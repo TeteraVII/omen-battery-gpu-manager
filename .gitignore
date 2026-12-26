@@ -1,0 +1,20 @@
+# Build outputs
+dist/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
+
+# Logs & temporary files
+*.log
+*.log.*
+*.tmp
+*.png
+*.xml
+
+# IDE / OS
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini

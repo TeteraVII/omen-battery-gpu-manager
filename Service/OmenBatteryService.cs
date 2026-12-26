@@ -198,7 +198,7 @@ namespace OmenBatteryManager.Service
         public void StopCore()
         {
             _running = false;
-            _wakeEvent.Set();
+            try { _wakeEvent.Set(); } catch { }
             if (_suspendNotifyHandle != IntPtr.Zero)
             {
                 try
@@ -207,6 +207,27 @@ namespace OmenBatteryManager.Service
                 }
                 catch { }
                 _suspendNotifyHandle = IntPtr.Zero;
+            }
+            bool evalExited = true;
+            try
+            {
+                if (_evalThread != null && _evalThread.IsAlive)
+                {
+                    evalExited = _evalThread.Join(2000);
+                }
+            }
+            catch { }
+            try
+            {
+                if (_pipeThread != null && _pipeThread.IsAlive)
+                {
+                    _pipeThread.Join(1500);
+                }
+            }
+            catch { }
+            if (evalExited)
+            {
+                try { _wakeEvent.Close(); } catch { }
             }
             Logger.Write("Servicio detenido.");
         }
@@ -236,7 +257,7 @@ namespace OmenBatteryManager.Service
         {
             TelemetryResult tel = HpWmiController.ReadBatteryTelemetry(!forceRefresh);
             EcResult ec = HpWmiController.ReadEcChargeOverride();
-            BiosSettingsResult bios = HpWmiController.ReadBiosBatterySettings();
+            BiosSettingsResult bios = HpWmiController.ReadBiosBatterySettings(forceRefresh);
 
             AppConfig cfgCopy;
             bool forceNormal;
@@ -439,10 +460,13 @@ namespace OmenBatteryManager.Service
         private PipeSecurity CreatePipeSecurity()
         {
             PipeSecurity ps = new PipeSecurity();
+            SecurityIdentifier networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
             SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             SecurityIdentifier adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
             SecurityIdentifier authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
 
+            // Deny remote SMB network clients; allow only local authenticated users & administrators.
+            ps.AddAccessRule(new PipeAccessRule(networkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
             ps.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
             ps.AddAccessRule(new PipeAccessRule(adminsSid, PipeAccessRights.FullControl, AccessControlType.Allow));
             ps.AddAccessRule(new PipeAccessRule(authUsersSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
@@ -517,8 +541,17 @@ namespace OmenBatteryManager.Service
                         }
                         else
                         {
-                            IpcRequest req = JsonHelper.Deserialize<IpcRequest>(line);
-                            resp = ProcessRequest(req);
+                            try
+                            {
+                                IpcRequest req = JsonHelper.Deserialize<IpcRequest>(line);
+                                resp = ProcessRequest(req);
+                            }
+                            catch (Exception parseEx)
+                            {
+                                resp = new StatusResponse();
+                                resp.Ok = false;
+                                resp.Error = "Solicitud IPC inválida: " + parseEx.Message;
+                            }
                         }
                         writer.WriteLine(JsonHelper.Serialize(resp));
                         writer.Flush();
@@ -602,6 +635,7 @@ namespace OmenBatteryManager.Service
             {
                 lock (StateLock)
                 {
+                    if (_config == null) _config = ConfigStore.Load();
                     int oldLimit = _config.MaxLimit;
                     if (req.LimitEnabled.HasValue) _config.LimitEnabled = req.LimitEnabled.Value;
                     if (req.MaxLimit.HasValue) _config.MaxLimit = req.MaxLimit.Value;
@@ -673,22 +707,25 @@ namespace OmenBatteryManager.Service
                 }
                 if (req.MaxCpuStateDc.HasValue)
                 {
-                    if (PowerSaverController.SetMaxCpuStateDc(req.MaxCpuStateDc.Value, out err))
-                        changes.Add("CPU máx Bat=" + req.MaxCpuStateDc.Value + "%");
+                    int clampedCpu = Math.Max(50, Math.Min(100, req.MaxCpuStateDc.Value));
+                    if (PowerSaverController.SetMaxCpuStateDc(clampedCpu, out err))
+                        changes.Add("CPU máx Bat=" + clampedCpu + "%");
                     else
                         errors.Add(err);
                 }
                 if (req.EnergySaverDcThreshold.HasValue)
                 {
-                    if (PowerSaverController.SetEnergySaverDcThreshold(req.EnergySaverDcThreshold.Value, out err))
-                        changes.Add("Ahorro Win=" + req.EnergySaverDcThreshold.Value + "%");
+                    int clampedEs = Math.Max(0, Math.Min(100, req.EnergySaverDcThreshold.Value));
+                    if (PowerSaverController.SetEnergySaverDcThreshold(clampedEs, out err))
+                        changes.Add("Ahorro Win=" + clampedEs + "%");
                     else
                         errors.Add(err);
                 }
                 if (req.PcieAspmDc.HasValue)
                 {
-                    if (PowerSaverController.SetPcieAspmDc(req.PcieAspmDc.Value, out err))
-                        changes.Add("ASPM Bat=" + req.PcieAspmDc.Value);
+                    int clampedAspm = Math.Max(0, Math.Min(2, req.PcieAspmDc.Value));
+                    if (PowerSaverController.SetPcieAspmDc(clampedAspm, out err))
+                        changes.Add("ASPM Bat=" + clampedAspm);
                     else
                         errors.Add(err);
                 }
@@ -767,7 +804,7 @@ namespace OmenBatteryManager.Service
             else if (action == "gpu_sleep_bounce")
             {
                 GpuStatus g = GpuPowerController.SleepBounceGpu();
-                StatusResponse resp = EvaluateAndApply(false, true);
+                StatusResponse resp = EvaluateAndApply(false, false);
                 resp.Gpu = g;
                 if (!string.IsNullOrEmpty(g.Error))
                 {

@@ -390,6 +390,62 @@ namespace OmenBatteryManager.Tests
                 g.StateCode, g.GpuPowerState, g.HdaPowerState, g.Gpp9PowerState, swCold.ElapsedMilliseconds, swWarm.ElapsedMilliseconds));
         }
 
+        private static void TestGpuStateClassificationAndProtection()
+        {
+            string code, label;
+
+            GpuPowerController.ClassifyGpuState(false, 4, 4, 4, out code, out label);
+            AssertEqual("D3cold", code, "ClassifyGpuState D4/D4/D4 => D3cold");
+
+            GpuPowerController.ClassifyGpuState(false, 4, -1, 4, out code, out label);
+            AssertEqual("D3cold", code, "ClassifyGpuState D4/no-HDA/D4 => D3cold");
+
+            GpuPowerController.ClassifyGpuState(false, 4, 4, 1, out code, out label);
+            AssertEqual("D3hot", code, "ClassifyGpuState D4/D4/D1 => D3hot");
+
+            GpuPowerController.ClassifyGpuState(false, 4, 1, 4, out code, out label);
+            AssertEqual("D3hot", code, "ClassifyGpuState D4/D1/D4 => D3hot");
+
+            GpuPowerController.ClassifyGpuState(false, 1, 1, 1, out code, out label);
+            AssertEqual("D0", code, "ClassifyGpuState D1/D1/D1 => D0");
+
+            GpuPowerController.ClassifyGpuState(true, 4, 4, 1, out code, out label);
+            AssertEqual("DisabledPnp", code, "ClassifyGpuState DisabledPnp with PCIe D0");
+            AssertTrue(label.IndexOf("D0", StringComparison.OrdinalIgnoreCase) >= 0, "DisabledPnp PCIe D0 label warns about D0");
+
+            GpuPowerController.ClassifyGpuState(true, 4, -1, 4, out code, out label);
+            AssertEqual("DisabledPnp", code, "ClassifyGpuState DisabledPnp with PCIe D3");
+            AssertTrue(label.IndexOf("D0", StringComparison.OrdinalIgnoreCase) < 0, "DisabledPnp PCIe D3 label has no D0 warning");
+
+            AssertEqual(true, GpuPowerController.IsProtectedProcessName("dwm"), "Protected: dwm");
+            AssertEqual(true, GpuPowerController.IsProtectedProcessName("WinLogon"), "Protected: WinLogon (case-insensitive)");
+            AssertEqual(true, GpuPowerController.IsProtectedProcessName("sihost"), "Protected: sihost");
+            AssertEqual(true, GpuPowerController.IsProtectedProcessName("audiodg"), "Protected: audiodg");
+            AssertEqual(true, GpuPowerController.IsProtectedProcessName(""), "Protected: empty name");
+            AssertEqual(false, GpuPowerController.IsProtectedProcessName("chrome"), "Non-protected: chrome");
+            AssertEqual(false, GpuPowerController.IsProtectedProcessName("blender"), "Non-protected: blender");
+        }
+
+        private static void TestHpWmiPureHelpers()
+        {
+            AssertEqual("Normal", HpWmiController.InterpretEcMode(new byte[] { 0x00, 0x00, 0x00, 0x00 }), "EC 0x00 => Normal");
+            AssertEqual("Charging", HpWmiController.InterpretEcMode(new byte[] { 0x01, 0x00, 0x00, 0x00 }), "EC 0x01 => Charging");
+            AssertEqual("Discharge", HpWmiController.InterpretEcMode(new byte[] { 0x02, 0x00, 0x00, 0x00 }), "EC 0x02 => Discharge");
+            AssertEqual("Charging", HpWmiController.InterpretEcMode(new byte[] { 0x03, 0x00, 0x00, 0x00 }), "EC 0x03 => Charging");
+            AssertEqual("Inhibit", HpWmiController.InterpretEcMode(new byte[] { 0x04, 0x00, 0x00, 0x00 }), "EC 0x04 => Inhibit");
+            AssertEqual("Inhibit", HpWmiController.InterpretEcMode(new byte[] { 0x05, 0x00, 0x00, 0x00 }), "EC 0x05 => Inhibit");
+            AssertEqual("Shipping", HpWmiController.InterpretEcMode(new byte[] { 0x06, 0x00, 0x00, 0x00 }), "EC 0x06 => Shipping");
+            AssertEqual("Unknown", HpWmiController.InterpretEcMode(null), "EC null => Unknown");
+            AssertEqual("Unknown", HpWmiController.InterpretEcMode(new byte[0]), "EC empty => Unknown");
+            AssertEqual(true, HpWmiController.IsNormalOrChargingMode("Normal"), "IsNormalOrChargingMode(Normal)");
+            AssertEqual(true, HpWmiController.IsNormalOrChargingMode("Charging"), "IsNormalOrChargingMode(Charging)");
+            AssertEqual(false, HpWmiController.IsNormalOrChargingMode("Inhibit"), "IsNormalOrChargingMode(Inhibit)");
+
+            string biosErr;
+            AssertEqual(false, HpWmiController.SetBiosBatterySetting("Arbitrary BIOS Key", "Enable", out biosErr), "BIOS allowlist rejects arbitrary key");
+            AssertEqual(false, HpWmiController.SetBiosBatterySetting("Adaptive Battery Extender", "InvalidVal", out biosErr), "BIOS allowlist rejects invalid value");
+        }
+
         private static void TestFlyoutUiStateMatrix()
         {
             using (FlyoutForm form = new FlyoutForm(null))
@@ -482,6 +538,22 @@ namespace OmenBatteryManager.Tests
                     }
                 }
                 AssertEqual("En batería", pillText, "Unplugged with stale EcMode=Inhibit shows 'En batería' (not Passthrough)");
+
+                // 6. Verify Alt+F4 / UserClosing hides FlyoutForm instead of disposing it
+                form.Location = new System.Drawing.Point(-20000, -20000);
+                form.Show();
+                form.Close();
+                AssertEqual(false, form.IsDisposed, "FlyoutForm UserClosing does not dispose form");
+                AssertEqual(false, form.Visible, "FlyoutForm UserClosing hides form");
+
+                // Repeat identical GPU process list update to ensure diff-check path stays clean
+                form.UpdateData(bat);
+                form.UpdateData(bat);
+
+                // AllowClose lets Close() succeed cleanly
+                form.AllowClose();
+                form.Close();
+                AssertEqual(true, form.IsDisposed, "FlyoutForm AllowClose()+Close() disposes cleanly");
 
                 AssertTrue(true, "FlyoutForm UpdateData succeeded across all 5 state matrices & 3 tabs");
             }
@@ -590,6 +662,8 @@ namespace OmenBatteryManager.Tests
             TestPowerSaverLiveReadOnly();
             TestDisplayHelperLiveReadOnly();
             TestGpuNonBlockingRead();
+            TestGpuStateClassificationAndProtection();
+            TestHpWmiPureHelpers();
             TestFlyoutUiStateMatrix();
 
             if (args != null && args.Length >= 2 && args[0] == "--render-preview")

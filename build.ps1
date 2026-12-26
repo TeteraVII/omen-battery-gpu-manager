@@ -12,6 +12,7 @@ if (-not (Test-Path $dist)) {
     New-Item -ItemType Directory -Path $dist | Out-Null
 }
 
+$asmInfo = Join-Path $root 'Shared\AssemblyInfo.cs'
 $models = Join-Path $root 'Shared\Models.cs'
 $wmi = Join-Path $root 'Shared\HpWmiController.cs'
 $gpu = Join-Path $root 'Shared\GpuPowerController.cs'
@@ -25,26 +26,26 @@ $svcOut = Join-Path $dist 'OmenBatteryService.exe'
 $trayOut = Join-Path $dist 'OmenBatteryTray.exe'
 
 Write-Host "Compilando OmenBatteryService.exe..." -ForegroundColor Cyan
-& $csc /nologo /target:exe /platform:x64 /optimize+ /out:$svcOut `
+& $csc /nologo /warn:4 /target:exe /platform:x64 /optimize+ /out:$svcOut `
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Management.dll `
     /reference:System.ServiceProcess.dll `
     /reference:System.Web.Extensions.dll `
-    $models $wmi $gpu $runtime $powerSaver $svcSrc
+    $asmInfo $models $wmi $gpu $runtime $powerSaver $svcSrc
 if ($LASTEXITCODE -ne 0) {
     throw "Fallo al compilar OmenBatteryService.exe (exit $LASTEXITCODE)"
 }
 
 Write-Host "Compilando OmenBatteryTray.exe..." -ForegroundColor Cyan
-& $csc /nologo /target:winexe /platform:x64 /optimize+ /out:$trayOut `
+& $csc /nologo /warn:4 /target:winexe /platform:x64 /optimize+ /out:$trayOut `
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Drawing.dll `
     /reference:System.Management.dll `
     /reference:System.Windows.Forms.dll `
     /reference:System.Web.Extensions.dll `
-    $models $powerSaver $displayHelper $traySrc
+    $asmInfo $models $powerSaver $displayHelper $traySrc
 if ($LASTEXITCODE -ne 0) {
     throw "Fallo al compilar OmenBatteryTray.exe (exit $LASTEXITCODE)"
 }

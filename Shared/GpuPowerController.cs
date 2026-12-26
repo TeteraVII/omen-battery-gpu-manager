@@ -37,10 +37,14 @@ namespace OmenBatteryManager.Shared
 
         private static readonly string[] ProtectedProcessNames = new string[]
         {
-            "system", "idle", "dwm", "csrss", "wininit", "services", "lsass", "smss", "svchost",
+            "system", "idle", "dwm", "csrss", "wininit", "winlogon", "logonui", "services", "lsass", "smss", "svchost",
+            "sihost", "shellexperiencehost", "startmenuexperiencehost", "textinputhost", "lockapp",
+            "fontdrvhost", "audiodg", "ctfmon", "wmiprvse", "conhost", "dashost",
             "radeonsoftware", "amdrsserv", "nvcontainer", "nvdisplay.container",
             "omencommandcenterbackground", "omenbatteryservice", "omenbatterytray", "explorer"
         };
+
+        private static readonly Regex PidRegex = new Regex(@"pid_(\d+)_", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DEVPROPKEY
@@ -117,21 +121,25 @@ namespace OmenBatteryManager.Shared
             {
                 using (ManagementObjectSearcher s = new ManagementObjectSearcher(
                     "SELECT PNPDeviceID, Name FROM Win32_PnPEntity WHERE PNPClass = 'Display' AND PNPDeviceID LIKE 'PCI\\\\VEN_10DE%'"))
+                using (ManagementObjectCollection col = s.Get())
                 {
-                    foreach (ManagementObject mo in s.Get())
+                    foreach (ManagementObject mo in col)
                     {
-                        string id = mo["PNPDeviceID"] as string;
-                        string name = mo["Name"] as string;
-                        if (!string.IsNullOrEmpty(id))
+                        using (mo)
                         {
-                            if (CM_Locate_DevNodeW(out gpuDevInst, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS)
+                            string id = mo["PNPDeviceID"] as string;
+                            string name = mo["Name"] as string;
+                            if (!string.IsNullOrEmpty(id))
                             {
-                                _cachedGpuInstanceId = id;
-                                if (!string.IsNullOrEmpty(name))
+                                if (CM_Locate_DevNodeW(out gpuDevInst, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS)
                                 {
-                                    _cachedGpuName = name.Trim();
+                                    _cachedGpuInstanceId = id;
+                                    if (!string.IsNullOrEmpty(name))
+                                    {
+                                        _cachedGpuName = name.Trim();
+                                    }
+                                    return true;
                                 }
-                                return true;
                             }
                         }
                     }
@@ -145,21 +153,25 @@ namespace OmenBatteryManager.Shared
             {
                 using (ManagementObjectSearcher s = new ManagementObjectSearcher(
                     "SELECT PNPDeviceID, Name FROM Win32_VideoController WHERE PNPDeviceID LIKE 'PCI\\\\VEN_10DE%'"))
+                using (ManagementObjectCollection col = s.Get())
                 {
-                    foreach (ManagementObject mo in s.Get())
+                    foreach (ManagementObject mo in col)
                     {
-                        string id = mo["PNPDeviceID"] as string;
-                        string name = mo["Name"] as string;
-                        if (!string.IsNullOrEmpty(id))
+                        using (mo)
                         {
-                            if (CM_Locate_DevNodeW(out gpuDevInst, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS)
+                            string id = mo["PNPDeviceID"] as string;
+                            string name = mo["Name"] as string;
+                            if (!string.IsNullOrEmpty(id))
                             {
-                                _cachedGpuInstanceId = id;
-                                if (!string.IsNullOrEmpty(name))
+                                if (CM_Locate_DevNodeW(out gpuDevInst, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS)
                                 {
-                                    _cachedGpuName = name.Trim();
+                                    _cachedGpuInstanceId = id;
+                                    if (!string.IsNullOrEmpty(name))
+                                    {
+                                        _cachedGpuName = name.Trim();
+                                    }
+                                    return true;
                                 }
-                                return true;
                             }
                         }
                     }
@@ -177,7 +189,7 @@ namespace OmenBatteryManager.Shared
             uint child;
             if (CM_Get_Child(out child, rootPortDevInst, 0) != CR_SUCCESS) return 0;
             uint cur = child;
-            for (int i = 0; i < 16; i++)
+            for (int i = 0; i < 64; i++)
             {
                 if (cur != gpuDevInst)
                 {
@@ -245,7 +257,7 @@ namespace OmenBatteryManager.Shared
             if (CM_Get_Child(out child, gpuDevInst, 0) != CR_SUCCESS) return list.ToArray();
 
             uint cur = child;
-            for (int i = 0; i < 16; i++)
+            for (int i = 0; i < 64; i++)
             {
                 string id = GetDeviceId(cur);
                 if (!string.IsNullOrEmpty(id) && id.StartsWith("DISPLAY\\", StringComparison.OrdinalIgnoreCase))
@@ -277,6 +289,29 @@ namespace OmenBatteryManager.Shared
             return false;
         }
 
+        private static void AccumulateCategoryCounter(
+            InstanceDataCollection col,
+            string luidToken,
+            Dictionary<int, double> bucket)
+        {
+            if (col == null) return;
+            foreach (InstanceData id in col.Values)
+            {
+                if (id == null || string.IsNullOrEmpty(id.InstanceName)) continue;
+                if (id.InstanceName.IndexOf(luidToken, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                long raw = id.Sample.RawValue;
+                if (raw <= 0) continue;
+
+                Match m = PidRegex.Match(id.InstanceName);
+                if (!m.Success) continue;
+                int pid;
+                if (!int.TryParse(m.Groups[1].Value, out pid)) continue;
+
+                bucket[pid] = (bucket.ContainsKey(pid) ? bucket[pid] : 0.0) + raw;
+            }
+        }
+
         private static GpuProcessInfo[] ReadActiveGpuProcesses(string luidToken, out string note)
         {
             note = "";
@@ -288,48 +323,20 @@ namespace OmenBatteryManager.Shared
 
             Dictionary<int, double> dedicated = new Dictionary<int, double>();
             Dictionary<int, double> shared = new Dictionary<int, double>();
-            Regex pidRegex = new Regex(@"pid_(\d+)_", RegexOptions.IgnoreCase);
 
             try
             {
                 PerformanceCounterCategory cat = new PerformanceCounterCategory("GPU Process Memory");
-                string[] instances = cat.GetInstanceNames();
-                for (int i = 0; i < instances.Length; i++)
+                InstanceDataCollectionCollection data = cat.ReadCategory();
+                if (data != null)
                 {
-                    string inst = instances[i];
-                    if (inst.IndexOf(luidToken, StringComparison.OrdinalIgnoreCase) < 0) continue;
-
-                    Match m = pidRegex.Match(inst);
-                    if (!m.Success) continue;
-                    int pid;
-                    if (!int.TryParse(m.Groups[1].Value, out pid)) continue;
-
-                    double dedVal = 0;
-                    double shVal = 0;
-                    try
+                    if (data.Contains("Dedicated Usage"))
                     {
-                        using (PerformanceCounter cDed = new PerformanceCounter("GPU Process Memory", "Dedicated Usage", inst, true))
-                        {
-                            dedVal = cDed.NextValue();
-                        }
+                        AccumulateCategoryCounter(data["Dedicated Usage"], luidToken, dedicated);
                     }
-                    catch { }
-                    try
+                    if (data.Contains("Shared Usage"))
                     {
-                        using (PerformanceCounter cSh = new PerformanceCounter("GPU Process Memory", "Shared Usage", inst, true))
-                        {
-                            shVal = cSh.NextValue();
-                        }
-                    }
-                    catch { }
-
-                    if (dedVal > 0)
-                    {
-                        dedicated[pid] = (dedicated.ContainsKey(pid) ? dedicated[pid] : 0) + dedVal;
-                    }
-                    if (shVal > 0)
-                    {
-                        shared[pid] = (shared.ContainsKey(pid) ? shared[pid] : 0) + shVal;
+                        AccumulateCategoryCounter(data["Shared Usage"], luidToken, shared);
                     }
                 }
 
@@ -340,21 +347,26 @@ namespace OmenBatteryManager.Shared
                 foreach (int pid in pids)
                 {
                     string name = "PID " + pid;
+                    bool isProtected = false;
                     try
                     {
                         using (Process p = Process.GetProcessById(pid))
                         {
                             name = p.ProcessName;
+                            isProtected = (p.SessionId == 0) || IsProtectedProcessName(name);
                         }
                     }
-                    catch { }
+                    catch
+                    {
+                        isProtected = true;
+                    }
 
                     GpuProcessInfo info = new GpuProcessInfo();
                     info.Pid = pid;
                     info.Name = name;
                     info.DedicatedMb = dedicated.ContainsKey(pid) ? Math.Round(dedicated[pid] / (1024.0 * 1024.0), 1) : 0;
                     info.SharedMb = shared.ContainsKey(pid) ? Math.Round(shared[pid] / (1024.0 * 1024.0), 1) : 0;
-                    info.Protected = IsProtectedProcessName(name);
+                    info.Protected = isProtected;
                     result.Add(info);
                 }
 
@@ -456,6 +468,44 @@ namespace OmenBatteryManager.Shared
             });
         }
 
+        public static void ClassifyGpuState(
+            bool isDisabledPnp,
+            int gpuPowerState,
+            int hdaPowerState,
+            int rootPortPowerState,
+            out string stateCode,
+            out string stateLabel)
+        {
+            bool hdaSleeping = (hdaPowerState == 4 || hdaPowerState < 0);
+            if (isDisabledPnp)
+            {
+                stateCode = "DisabledPnp";
+                stateLabel = rootPortPowerState == 1
+                    ? "Deshabilitada PnP (PCIe en D0!)"
+                    : "Deshabilitada (PnP)";
+            }
+            else if (gpuPowerState == 4 && hdaSleeping && rootPortPowerState == 4)
+            {
+                stateCode = "D3cold";
+                stateLabel = "Apagada (D3cold ~0 W)";
+            }
+            else if (gpuPowerState == 4 && (rootPortPowerState == 1 || hdaPowerState == 1))
+            {
+                stateCode = "D3hot";
+                stateLabel = "Reposo parcial (D3hot)";
+            }
+            else if (gpuPowerState == 1)
+            {
+                stateCode = "D0";
+                stateLabel = "Despierta (D0)";
+            }
+            else
+            {
+                stateCode = "Unknown";
+                stateLabel = string.Format("Estado D{0}/D{1}/D{2}", gpuPowerState, hdaPowerState, rootPortPowerState);
+            }
+        }
+
         private static GpuStatus ReadGpuStatusUnlocked(bool includeProcesses, bool forceRefreshProcesses, bool syncScan)
         {
             GpuStatus gs = new GpuStatus();
@@ -495,33 +545,11 @@ namespace OmenBatteryManager.Shared
 
             gs.AttachedMonitors = GetAttachedMonitors(gpuDevInst);
 
-            if (gs.IsDisabledPnp)
-            {
-                gs.StateCode = "DisabledPnp";
-                gs.StateLabel = gs.Gpp9PowerState == 1
-                    ? "Deshabilitada PnP (PCIe en D0!)"
-                    : "Deshabilitada (PnP)";
-            }
-            else if (gs.GpuPowerState == 4 && gs.HdaPowerState == 4 && gs.Gpp9PowerState == 4)
-            {
-                gs.StateCode = "D3cold";
-                gs.StateLabel = "Apagada (D3cold ~0 W)";
-            }
-            else if (gs.GpuPowerState == 4 && gs.Gpp9PowerState == 1)
-            {
-                gs.StateCode = "D3hot";
-                gs.StateLabel = "Reposo parcial (D3hot)";
-            }
-            else if (gs.GpuPowerState == 1)
-            {
-                gs.StateCode = "D0";
-                gs.StateLabel = "Despierta (D0)";
-            }
-            else
-            {
-                gs.StateCode = "Unknown";
-                gs.StateLabel = string.Format("Estado D{0}/D{1}/D{2}", gs.GpuPowerState, gs.HdaPowerState, gs.Gpp9PowerState);
-            }
+            string stateCode;
+            string stateLabel;
+            ClassifyGpuState(gs.IsDisabledPnp, gs.GpuPowerState, gs.HdaPowerState, gs.Gpp9PowerState, out stateCode, out stateLabel);
+            gs.StateCode = stateCode;
+            gs.StateLabel = stateLabel;
 
             if (includeProcesses && !gs.IsDisabledPnp && gs.GpuPowerState == 1 && luid != 0)
             {
@@ -736,7 +764,7 @@ namespace OmenBatteryManager.Shared
                     using (Process p = Process.GetProcessById(pid))
                     {
                         string pname = p.ProcessName;
-                        if (IsProtectedProcessName(pname))
+                        if (p.SessionId == 0 || IsProtectedProcessName(pname))
                         {
                             skipped++;
                             continue;

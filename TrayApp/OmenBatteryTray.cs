@@ -8,6 +8,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -24,7 +25,7 @@ namespace OmenBatteryManager.TrayApp
         private IntPtr _currentIconHandle = IntPtr.Zero;
         private Icon _currentIcon = null;
         private StatusResponse _lastStatus = null;
-        private bool _pollInFlight = false;
+        private volatile bool _pollInFlight = false;
         private bool _pendingRefresh = false;
         private long _requestSeq = 0;
         private long _lastAppliedSeq = 0;
@@ -745,8 +746,16 @@ namespace OmenBatteryManager.TrayApp
         public void ExitApp()
         {
             try { SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged; } catch { }
-            _pollTimer.Stop();
-            _notifyIcon.Visible = false;
+            if (_pollTimer != null)
+            {
+                _pollTimer.Stop();
+                _pollTimer.Dispose();
+                _pollTimer = null;
+            }
+            if (_notifyIcon != null)
+            {
+                _notifyIcon.Visible = false;
+            }
             if (_currentIcon != null)
             {
                 _currentIcon.Dispose();
@@ -757,9 +766,19 @@ namespace OmenBatteryManager.TrayApp
                 DestroyIcon(_currentIconHandle);
                 _currentIconHandle = IntPtr.Zero;
             }
-            _notifyIcon.Dispose();
+            if (_notifyIcon != null)
+            {
+                _notifyIcon.Dispose();
+                _notifyIcon = null;
+            }
+            if (_contextMenu != null)
+            {
+                _contextMenu.Dispose();
+                _contextMenu = null;
+            }
             if (_flyout != null && !_flyout.IsDisposed)
             {
+                _flyout.AllowClose();
                 _flyout.Close();
                 _flyout.Dispose();
             }
@@ -771,6 +790,7 @@ namespace OmenBatteryManager.TrayApp
     {
         private readonly TrayAppContext _ctx;
         private bool _updatingUi = false;
+        private bool _allowClose = false;
         private StatusResponse _currentStatus = null;
         private int _activeTab = 0;
         private DateTime _localActionUntilUtc = DateTime.MinValue;
@@ -861,6 +881,22 @@ namespace OmenBatteryManager.TrayApp
         private int[] _killablePids = new int[0];
 
         public int ActiveTab { get { return _activeTab; } }
+
+        public void AllowClose()
+        {
+            _allowClose = true;
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
 
         public FlyoutForm(TrayAppContext ctx)
         {
@@ -1151,8 +1187,10 @@ namespace OmenBatteryManager.TrayApp
             _trackLimit.Size = new Size(360, 36);
             _trackLimit.Scroll += delegate(object s, EventArgs e)
             {
+                int hyst = (_currentStatus != null && _currentStatus.Config != null) ? _currentStatus.Config.Hysteresis : 5;
                 _lblLimitValue.Text = _trackLimit.Value.ToString() + "%";
-                _lblHysteresis.Text = string.Format("Reanuda carga al {0}% (histéresis 5%)", Math.Max(20, _trackLimit.Value - 5));
+                _lblHysteresis.Text = string.Format("Reanuda carga al {0}% (histéresis {1}%)",
+                    Math.Max(20, _trackLimit.Value - hyst), hyst);
             };
             _trackLimit.MouseUp += delegate(object s, MouseEventArgs e)
             {
@@ -2024,7 +2062,7 @@ namespace OmenBatteryManager.TrayApp
                             string oldVal = key.GetValue(hits[i]) as string;
                             if (!string.IsNullOrEmpty(oldVal))
                             {
-                                string newVal = oldVal.Replace("GpuPreference=2", "GpuPreference=1");
+                                string newVal = Regex.Replace(oldVal, "GpuPreference=2", "GpuPreference=1", RegexOptions.IgnoreCase);
                                 key.SetValue(hits[i], newVal, RegistryValueKind.String);
                             }
                         }
@@ -2087,9 +2125,12 @@ namespace OmenBatteryManager.TrayApp
         public void ShowNearTray()
         {
             RefreshDisplayInfo();
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Screen screen = Screen.FromPoint(Cursor.Position);
+            Rectangle wa = (screen != null) ? screen.WorkingArea : Screen.PrimaryScreen.WorkingArea;
             int x = wa.Right - Width - 10;
             int y = wa.Bottom - Height - 10;
+            if (x < wa.Left + 4) x = wa.Left + 4;
+            if (y < wa.Top + 4) y = wa.Top + 4;
             Location = new Point(x, y);
             Show();
             Activate();
@@ -2191,10 +2232,10 @@ namespace OmenBatteryManager.TrayApp
                 if (!_trackLimit.Capture)
                 {
                     _trackLimit.Value = lim;
+                    _lblLimitValue.Text = lim.ToString() + "%";
+                    _lblHysteresis.Text = string.Format("Reanuda carga al {0}% (histéresis {1}%)",
+                        Math.Max(20, lim - resp.Config.Hysteresis), resp.Config.Hysteresis);
                 }
-                _lblLimitValue.Text = lim.ToString() + "%";
-                _lblHysteresis.Text = string.Format("Reanuda carga al {0}% (histéresis {1}%)",
-                    Math.Max(20, lim - resp.Config.Hysteresis), resp.Config.Hysteresis);
 
                 for (int i = 0; i < Presets.Length; i++)
                 {
@@ -2357,7 +2398,7 @@ namespace OmenBatteryManager.TrayApp
                         _lblGpuProcNote.Text = "Monitor pasivo: jamás despierta la dGPU.";
                     }
 
-                    _lstGpuProcs.Items.Clear();
+                    List<string> procLines = new List<string>();
                     List<int> killList = new List<int>();
                     if (g.ActiveProcesses != null && g.ActiveProcesses.Length > 0)
                     {
@@ -2365,16 +2406,45 @@ namespace OmenBatteryManager.TrayApp
                         {
                             GpuProcessInfo pi = g.ActiveProcesses[i];
                             string tag = pi.Protected ? " [sistema]" : "";
-                            _lstGpuProcs.Items.Add(string.Format("{0} (PID {1}) — {2:0.0} MB{3}",
+                            procLines.Add(string.Format("{0} (PID {1}) — {2:0.0} MB{3}",
                                 pi.Name, pi.Pid, pi.DedicatedMb + pi.SharedMb, tag));
                             if (!pi.Protected) killList.Add(pi.Pid);
                         }
                     }
                     else
                     {
-                        _lstGpuProcs.Items.Add(g.StateCode == "D3cold"
+                        procLines.Add(g.StateCode == "D3cold"
                             ? "En reposo D3cold (~0 W). Ninguna app activa."
                             : "Ninguna app WDDM con uso >0 MB.");
+                    }
+
+                    bool listChanged = (_lstGpuProcs.Items.Count != procLines.Count);
+                    if (!listChanged)
+                    {
+                        for (int i = 0; i < procLines.Count; i++)
+                        {
+                            if (!string.Equals(_lstGpuProcs.Items[i] as string, procLines[i], StringComparison.Ordinal))
+                            {
+                                listChanged = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (listChanged)
+                    {
+                        _lstGpuProcs.BeginUpdate();
+                        try
+                        {
+                            _lstGpuProcs.Items.Clear();
+                            for (int i = 0; i < procLines.Count; i++)
+                            {
+                                _lstGpuProcs.Items.Add(procLines[i]);
+                            }
+                        }
+                        finally
+                        {
+                            _lstGpuProcs.EndUpdate();
+                        }
                     }
                     _killablePids = killList.ToArray();
                     _btnGpuKillProcs.Enabled = (_killablePids.Length > 0);

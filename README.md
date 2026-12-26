@@ -32,9 +32,15 @@ A lightweight, zero-dependency Windows system tray app + `LocalSystem` service f
 - **Strict EC command allowlist**: `HpWmiController.SetEcChargeMode` only allows `0x00` (Normal) and `0x05` (Inhibit / AC passthrough). Dangerous modes (`0x06` Shipping Mode, `0x07` Storage Mode) are blocked.
 - **Read-back verification**: On HP AMI firmware, `SBCO` always returns `rwReturnCode = 0` (`PASS`) even when rejected by the EC. Every write waits ~350 ms and verifies the actual hardware state via `GBCO` (`Data[0]`: `0x00` idle, `0x01`/`0x03` charging, `0x02` discharging, `0x04`/`0x05` inhibited).
 - **The D3cold Paradox (PnP Disable vs. Driver Idle)**: On tested HP OMEN hardware (`AMD` + `RTX 5070`), disabling the dGPU via PnP unloads `nvlddmkm.sys`, which leaves the parent PCIe root port stuck in `D0` and **increases** idle battery draw by ~14 W compared to leaving the GPU enabled in `D3cold` (~0 W). Use **Mode 1 (`D3cold`)** for maximum battery life; Mode 2 is only for hiding the GPU from apps.
-- **Elevated service**: `OmenBatteryManagerService` runs as `LocalSystem` and exposes a Named Pipe (`OmenBatteryManagerPipe`) accessible to authenticated local users so the tray app needs no UAC prompt on startup.
+- **Elevated service**: `OmenBatteryManagerService` runs as `LocalSystem` and exposes a local-only Named Pipe (`OmenBatteryManagerPipe`, explicitly denying `NetworkSid`) accessible to local authenticated users so the tray app needs no UAC prompt on startup.
 
-## Build, Install & Test (Zero External Dependencies)
+## Quick Install (Pre-built Release)
+
+1. Download the latest `OmenBatteryManager-v*.zip` from [GitHub Releases](https://github.com/TeteraVII/omen-battery-gpu-manager/releases).
+2. Extract the zip and run `.\install.ps1` in PowerShell (triggers one UAC prompt, runs the live EC/BIOS/GPU self-test, installs the service, and launches the tray app).
+3. To uninstall cleanly and restore EC Normal mode, run `.\uninstall.ps1`.
+
+## Build, Install & Test from Source (Zero External Dependencies)
 
 Requires Windows 10/11 with the built-in .NET Framework 4.x compiler (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`).
 

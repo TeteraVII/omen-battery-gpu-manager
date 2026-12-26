@@ -15,7 +15,15 @@ $elevatedScript = @"
 `$svc = Get-Service -Name '$serviceName' -ErrorAction SilentlyContinue
 if (`$svc) {
     Stop-Service -Name '$serviceName' -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
+    for (`$i = 0; `$i -lt 20; `$i++) {
+        Start-Sleep -Milliseconds 250
+        `$cur = Get-Service -Name '$serviceName' -ErrorAction SilentlyContinue
+        if (-not `$cur -or `$cur.Status -eq 'Stopped') { break }
+    }
+}
+for (`$i = 0; `$i -lt 20; `$i++) {
+    if (-not (Get-Process -Name 'OmenBatteryService' -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
 }
 if (Test-Path '$svcExe') {
     Start-Process -FilePath '$svcExe' -ArgumentList '--restore-normal' -Wait -NoNewWindow
@@ -27,9 +35,14 @@ if (`$svc) {
 if (Test-Path '$installDir') {
     Remove-Item -Path '$installDir' -Recurse -Force -ErrorAction SilentlyContinue
 }
+exit 0
 "@
 
 $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($elevatedScript))
 Write-Host "Solicitando elevación UAC para desinstalar el servicio y restaurar EC Normal..." -ForegroundColor Yellow
 $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $b64)
-Write-Host "Desinstalación finalizada (ExitCode=$($proc.ExitCode))." -ForegroundColor Green
+if ($proc.ExitCode -ne 0) {
+    Write-Host "La desinstalación elevada falló o fue cancelada (ExitCode=$($proc.ExitCode))." -ForegroundColor Red
+    exit $proc.ExitCode
+}
+Write-Host "Desinstalación finalizada correctamente." -ForegroundColor Green

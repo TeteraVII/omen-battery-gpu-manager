@@ -68,6 +68,8 @@ namespace OmenBatteryManager.Shared
         private static int _cachedFullChargedMwh = 0;
         private static int _cachedCycleCount = 0;
         private static bool _cachedFastStartup = false;
+        private static DateTime _lastBiosReadUtc = DateTime.MinValue;
+        private static BiosSettingsResult _cachedBios = null;
 
         private const uint CmdRead = 1;
         private const uint CmdWrite = 2;
@@ -137,9 +139,13 @@ namespace OmenBatteryManager.Shared
         {
             EcResult res = new EcResult();
             ManagementObjectSearcher searcher = null;
+            ManagementObjectCollection results = null;
             ManagementObject inst = null;
             ManagementClass inDataClass = null;
             ManagementObject inData = null;
+            ManagementBaseObject inParams = null;
+            ManagementBaseObject outParams = null;
+            ManagementBaseObject outData = null;
 
             try
             {
@@ -148,7 +154,8 @@ namespace OmenBatteryManager.Shared
 
                 ObjectQuery query = new ObjectQuery("SELECT * FROM hpqBIntM");
                 searcher = new ManagementObjectSearcher(scope, query);
-                foreach (ManagementObject mo in searcher.Get())
+                results = searcher.Get();
+                foreach (ManagementObject mo in results)
                 {
                     inst = mo;
                     break;
@@ -168,11 +175,11 @@ namespace OmenBatteryManager.Shared
                 inData["Size"] = size;
                 inData["hpqBData"] = payload;
 
-                ManagementBaseObject inParams = inst.GetMethodParameters("hpqBIOSInt4");
+                inParams = inst.GetMethodParameters("hpqBIOSInt4");
                 inParams["InData"] = inData;
 
-                ManagementBaseObject outParams = inst.InvokeMethod("hpqBIOSInt4", inParams, null);
-                ManagementBaseObject outData = outParams["OutData"] as ManagementBaseObject;
+                outParams = inst.InvokeMethod("hpqBIOSInt4", inParams, null);
+                outData = outParams != null ? (outParams["OutData"] as ManagementBaseObject) : null;
                 if (outData == null)
                 {
                     res.Error = "OutData es nulo en respuesta hpqBIOSInt4.";
@@ -207,9 +214,13 @@ namespace OmenBatteryManager.Shared
             }
             finally
             {
+                if (outData != null) outData.Dispose();
+                if (outParams != null) outParams.Dispose();
+                if (inParams != null) inParams.Dispose();
                 if (inData != null) inData.Dispose();
                 if (inDataClass != null) inDataClass.Dispose();
                 if (inst != null) inst.Dispose();
+                if (results != null) results.Dispose();
                 if (searcher != null) searcher.Dispose();
             }
 
@@ -271,36 +282,65 @@ namespace OmenBatteryManager.Shared
             }
         }
 
+        private static BiosSettingsResult CloneBiosResult(BiosSettingsResult src)
+        {
+            BiosSettingsResult copy = new BiosSettingsResult();
+            copy.Ok = src.Ok;
+            copy.AdaptiveExtenderValue = src.AdaptiveExtenderValue;
+            copy.AdaptiveExtenderStatus = src.AdaptiveExtenderStatus;
+            copy.BatteryHealthManagerValue = src.BatteryHealthManagerValue;
+            copy.Error = src.Error;
+            return copy;
+        }
+
         public static BiosSettingsResult ReadBiosBatterySettings()
         {
-            BiosSettingsResult res = new BiosSettingsResult();
+            return ReadBiosBatterySettings(false);
+        }
+
+        public static BiosSettingsResult ReadBiosBatterySettings(bool forceRefresh)
+        {
             lock (WmiLock)
             {
+                if (!forceRefresh && _cachedBios != null && _cachedBios.Ok &&
+                    (DateTime.UtcNow - _lastBiosReadUtc).TotalSeconds < 60.0)
+                {
+                    return CloneBiosResult(_cachedBios);
+                }
+
+                BiosSettingsResult res = new BiosSettingsResult();
                 ManagementObjectSearcher searcher = null;
+                ManagementObjectCollection results = null;
                 try
                 {
                     ManagementScope scope = new ManagementScope(@"\\.\root\HP\InstrumentedBIOS");
                     scope.Connect();
                     ObjectQuery query = new ObjectQuery("SELECT Name, CurrentValue FROM HP_BIOSEnumeration");
                     searcher = new ManagementObjectSearcher(scope, query);
-                    foreach (ManagementObject mo in searcher.Get())
+                    results = searcher.Get();
+                    foreach (ManagementObject mo in results)
                     {
-                        string name = mo["Name"] as string;
-                        string val = mo["CurrentValue"] as string;
-                        if (string.Equals(name, "Adaptive Battery Extender", StringComparison.OrdinalIgnoreCase))
+                        using (mo)
                         {
-                            res.AdaptiveExtenderValue = val != null ? val.Trim() : "";
-                        }
-                        else if (string.Equals(name, "Adaptive Battery Extender Status", StringComparison.OrdinalIgnoreCase))
-                        {
-                            res.AdaptiveExtenderStatus = val != null ? val.Trim() : "";
-                        }
-                        else if (string.Equals(name, "Battery Health Manager", StringComparison.OrdinalIgnoreCase))
-                        {
-                            res.BatteryHealthManagerValue = val != null ? val.Trim() : "";
+                            string name = mo["Name"] as string;
+                            string val = mo["CurrentValue"] as string;
+                            if (string.Equals(name, "Adaptive Battery Extender", StringComparison.OrdinalIgnoreCase))
+                            {
+                                res.AdaptiveExtenderValue = val != null ? val.Trim() : "";
+                            }
+                            else if (string.Equals(name, "Adaptive Battery Extender Status", StringComparison.OrdinalIgnoreCase))
+                            {
+                                res.AdaptiveExtenderStatus = val != null ? val.Trim() : "";
+                            }
+                            else if (string.Equals(name, "Battery Health Manager", StringComparison.OrdinalIgnoreCase))
+                            {
+                                res.BatteryHealthManagerValue = val != null ? val.Trim() : "";
+                            }
                         }
                     }
                     res.Ok = true;
+                    _cachedBios = CloneBiosResult(res);
+                    _lastBiosReadUtc = DateTime.UtcNow;
                 }
                 catch (Exception ex)
                 {
@@ -309,10 +349,11 @@ namespace OmenBatteryManager.Shared
                 }
                 finally
                 {
+                    if (results != null) results.Dispose();
                     if (searcher != null) searcher.Dispose();
                 }
+                return res;
             }
-            return res;
         }
 
         public static bool SetBiosBatterySetting(string name, string value, out string error)
@@ -341,14 +382,18 @@ namespace OmenBatteryManager.Shared
             lock (WmiLock)
             {
                 ManagementObjectSearcher searcher = null;
+                ManagementObjectCollection results = null;
                 ManagementObject iface = null;
+                ManagementBaseObject inParams = null;
+                ManagementBaseObject outParams = null;
                 try
                 {
                     ManagementScope scope = new ManagementScope(@"\\.\root\HP\InstrumentedBIOS");
                     scope.Connect();
                     ObjectQuery query = new ObjectQuery("SELECT * FROM HP_BIOSSettingInterface");
                     searcher = new ManagementObjectSearcher(scope, query);
-                    foreach (ManagementObject mo in searcher.Get())
+                    results = searcher.Get();
+                    foreach (ManagementObject mo in results)
                     {
                         iface = mo;
                         break;
@@ -359,13 +404,15 @@ namespace OmenBatteryManager.Shared
                         return false;
                     }
 
-                    ManagementBaseObject inParams = iface.GetMethodParameters("SetBIOSSetting");
+                    inParams = iface.GetMethodParameters("SetBIOSSetting");
                     inParams["Name"] = name;
                     inParams["Value"] = value;
                     inParams["Password"] = "";
 
-                    ManagementBaseObject outParams = iface.InvokeMethod("SetBIOSSetting", inParams, null);
+                    outParams = iface.InvokeMethod("SetBIOSSetting", inParams, null);
                     uint ret = Convert.ToUInt32(outParams["Return"]);
+                    _lastBiosReadUtc = DateTime.MinValue;
+                    _cachedBios = null;
                     if (ret != 0)
                     {
                         error = string.Format("SetBIOSSetting devolvió código {0} para '{1}'='{2}'.", ret, name, value);
@@ -380,7 +427,10 @@ namespace OmenBatteryManager.Shared
                 }
                 finally
                 {
+                    if (outParams != null) outParams.Dispose();
+                    if (inParams != null) inParams.Dispose();
                     if (iface != null) iface.Dispose();
+                    if (results != null) results.Dispose();
                     if (searcher != null) searcher.Dispose();
                 }
             }
@@ -396,6 +446,8 @@ namespace OmenBatteryManager.Shared
             lock (WmiLock)
             {
                 _lastSlowTelemetryUtc = DateTime.MinValue;
+                _lastBiosReadUtc = DateTime.MinValue;
+                _cachedBios = null;
             }
         }
 
@@ -431,16 +483,20 @@ namespace OmenBatteryManager.Shared
                 try
                 {
                     using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"\\.\root\wmi", "SELECT Charging, Discharging, PowerOnline, RemainingCapacity, Voltage, ChargeRate, DischargeRate FROM BatteryStatus"))
+                    using (ManagementObjectCollection col = s.Get())
                     {
-                        foreach (ManagementObject mo in s.Get())
+                        foreach (ManagementObject mo in col)
                         {
-                            t.Charging = Convert.ToBoolean(mo["Charging"]);
-                            t.Discharging = Convert.ToBoolean(mo["Discharging"]);
-                            t.AcOnline = Convert.ToBoolean(mo["PowerOnline"]);
-                            t.RemainingMwh = SafeToInt(mo["RemainingCapacity"]);
-                            t.VoltageMv = SafeToInt(mo["Voltage"]);
-                            t.ChargeRateMw = SafeToInt(mo["ChargeRate"]);
-                            t.DischargeRateMw = SafeToInt(mo["DischargeRate"]);
+                            using (mo)
+                            {
+                                t.Charging = Convert.ToBoolean(mo["Charging"]);
+                                t.Discharging = Convert.ToBoolean(mo["Discharging"]);
+                                t.AcOnline = Convert.ToBoolean(mo["PowerOnline"]);
+                                t.RemainingMwh = SafeToInt(mo["RemainingCapacity"]);
+                                t.VoltageMv = SafeToInt(mo["Voltage"]);
+                                t.ChargeRateMw = SafeToInt(mo["ChargeRate"]);
+                                t.DischargeRateMw = SafeToInt(mo["DischargeRate"]);
+                            }
                             break;
                         }
                     }
@@ -454,10 +510,14 @@ namespace OmenBatteryManager.Shared
                     try
                     {
                         using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"\\.\root\wmi", "SELECT FullChargedCapacity FROM BatteryFullChargedCapacity"))
+                        using (ManagementObjectCollection col = s.Get())
                         {
-                            foreach (ManagementObject mo in s.Get())
+                            foreach (ManagementObject mo in col)
                             {
-                                _cachedFullChargedMwh = SafeToInt(mo["FullChargedCapacity"]);
+                                using (mo)
+                                {
+                                    _cachedFullChargedMwh = SafeToInt(mo["FullChargedCapacity"]);
+                                }
                                 break;
                             }
                         }
@@ -469,10 +529,14 @@ namespace OmenBatteryManager.Shared
                     try
                     {
                         using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"\\.\root\wmi", "SELECT CycleCount FROM BatteryCycleCount"))
+                        using (ManagementObjectCollection col = s.Get())
                         {
-                            foreach (ManagementObject mo in s.Get())
+                            foreach (ManagementObject mo in col)
                             {
-                                _cachedCycleCount = SafeToInt(mo["CycleCount"]);
+                                using (mo)
+                                {
+                                    _cachedCycleCount = SafeToInt(mo["CycleCount"]);
+                                }
                                 break;
                             }
                         }
@@ -509,7 +573,10 @@ namespace OmenBatteryManager.Shared
 
             if (t.FullChargedMwh > 0 && t.BatteryPercent == 0)
             {
-                t.BatteryPercent = (int)Math.Round((double)t.RemainingMwh * 100.0 / t.FullChargedMwh);
+                int pct = (int)Math.Round((double)t.RemainingMwh * 100.0 / t.FullChargedMwh);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                t.BatteryPercent = pct;
             }
 
             return t;

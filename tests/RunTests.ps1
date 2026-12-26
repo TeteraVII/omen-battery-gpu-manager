@@ -6,7 +6,7 @@ $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 $outExe = Join-Path $testsDir 'UnitTests.exe'
 
-& $csc /nologo /target:exe /platform:x64 /out:$outExe `
+& $csc /nologo /warn:4 /target:exe /platform:x64 /out:$outExe `
     /main:OmenBatteryManager.Tests.UnitTests `
     /reference:System.dll `
     /reference:System.Core.dll `

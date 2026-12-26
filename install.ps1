@@ -6,7 +6,13 @@ $svcSrc = Join-Path $dist 'OmenBatteryService.exe'
 $traySrc = Join-Path $dist 'OmenBatteryTray.exe'
 
 if (-not (Test-Path $svcSrc) -or -not (Test-Path $traySrc)) {
-    throw "Faltan binarios en $dist. Ejecuta primero .\build.ps1"
+    # Support flat extracted GitHub Release zip where binaries live next to install.ps1
+    $svcSrc = Join-Path $root 'OmenBatteryService.exe'
+    $traySrc = Join-Path $root 'OmenBatteryTray.exe'
+}
+
+if (-not (Test-Path $svcSrc) -or -not (Test-Path $traySrc)) {
+    throw "Faltan binarios (OmenBatteryService.exe / OmenBatteryTray.exe) en $dist ni en $root. Ejecuta primero .\build.ps1 o extrae el zip de release completo."
 }
 
 Write-Host "Cerrando OmenBatteryTray si está en ejecución..." -ForegroundColor Cyan
@@ -20,6 +26,11 @@ $installLog = Join-Path $env:TEMP 'omen_battery_install.txt'
 if (Test-Path $selfTestLog) { Remove-Item $selfTestLog -Force }
 if (Test-Path $installLog) { Remove-Item $installLog -Force }
 
+$escSvcSrc = $svcSrc.Replace("'", "''")
+$escTraySrc = $traySrc.Replace("'", "''")
+$escSelfTestLog = $selfTestLog.Replace("'", "''")
+$escInstallLog = $installLog.Replace("'", "''")
+
 $elevatedScript = @"
 `$ErrorActionPreference = 'Continue'
 `$log = New-Object System.Text.StringBuilder
@@ -31,26 +42,37 @@ try {
     if (`$svc) {
         if (`$svc.Status -ne 'Stopped') {
             Stop-Service -Name '$serviceName' -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
+            for (`$i = 0; `$i -lt 20; `$i++) {
+                Start-Sleep -Milliseconds 250
+                `$cur = Get-Service -Name '$serviceName' -ErrorAction SilentlyContinue
+                if (-not `$cur -or `$cur.Status -eq 'Stopped') { break }
+            }
         }
         sc.exe delete '$serviceName' | Out-String | ForEach-Object { L `$_.Trim() }
-        Start-Sleep -Seconds 1
+        for (`$i = 0; `$i -lt 40; `$i++) {
+            Start-Sleep -Milliseconds 250
+            if (-not (Get-Service -Name '$serviceName' -ErrorAction SilentlyContinue)) { break }
+        }
+    }
+    for (`$i = 0; `$i -lt 20; `$i++) {
+        if (-not (Get-Process -Name 'OmenBatteryService' -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 250
     }
 
     L "=== COPY BINARIES ==="
     if (-not (Test-Path '$installDir')) {
         New-Item -ItemType Directory -Path '$installDir' -Force | Out-Null
     }
-    Copy-Item -Path '$svcSrc' -Destination '$installDir\OmenBatteryService.exe' -Force
-    Copy-Item -Path '$traySrc' -Destination '$installDir\OmenBatteryTray.exe' -Force
+    Copy-Item -Path '$escSvcSrc' -Destination '$installDir\OmenBatteryService.exe' -Force
+    Copy-Item -Path '$escTraySrc' -Destination '$installDir\OmenBatteryTray.exe' -Force
     L "Copied to $installDir"
 
     L "=== RUN LIVE SELF-TEST ==="
-    `$p = Start-Process -FilePath '$installDir\OmenBatteryService.exe' -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput '$selfTestLog' -RedirectStandardError '$selfTestLog.err'
+    `$p = Start-Process -FilePath '$installDir\OmenBatteryService.exe' -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput '$escSelfTestLog' -RedirectStandardError '$escSelfTestLog.err'
     L ("SelfTestExitCode=" + `$p.ExitCode)
     if (`$p.ExitCode -ne 0) {
         L "ABORT: Self-test failed; service will not be installed."
-        `$log.ToString() | Out-File -FilePath '$installLog' -Encoding UTF8
+        `$log.ToString() | Out-File -FilePath '$escInstallLog' -Encoding UTF8
         exit `$p.ExitCode
     }
 
@@ -62,11 +84,11 @@ try {
     Start-Sleep -Seconds 1
     `$s = Get-Service -Name '$serviceName'
     L ("ServiceStatus=" + `$s.Status)
-    `$log.ToString() | Out-File -FilePath '$installLog' -Encoding UTF8
+    `$log.ToString() | Out-File -FilePath '$escInstallLog' -Encoding UTF8
     exit 0
 } catch {
     L ("ERROR: " + `$_.Exception.Message)
-    `$log.ToString() | Out-File -FilePath '$installLog' -Encoding UTF8
+    `$log.ToString() | Out-File -FilePath '$escInstallLog' -Encoding UTF8
     exit 10
 }
 "@

@@ -377,6 +377,7 @@ namespace OmenBatteryManager.Shared
 
         private static void SaveInternal(AppConfig config)
         {
+            string tmp = Constants.ConfigPath + ".tmp";
             try
             {
                 if (!Directory.Exists(Constants.DataDirectory))
@@ -384,17 +385,28 @@ namespace OmenBatteryManager.Shared
                     Directory.CreateDirectory(Constants.DataDirectory);
                 }
                 string json = JsonHelper.Serialize(config);
-                string tmp = Constants.ConfigPath + ".tmp";
                 File.WriteAllText(tmp, json, new UTF8Encoding(false));
                 if (File.Exists(Constants.ConfigPath))
                 {
-                    File.Delete(Constants.ConfigPath);
+                    try
+                    {
+                        File.Replace(tmp, Constants.ConfigPath, null, true);
+                    }
+                    catch
+                    {
+                        File.Delete(Constants.ConfigPath);
+                        File.Move(tmp, Constants.ConfigPath);
+                    }
                 }
-                File.Move(tmp, Constants.ConfigPath);
+                else
+                {
+                    File.Move(tmp, Constants.ConfigPath);
+                }
             }
             catch (Exception ex)
             {
                 Logger.Write("ConfigStore.Save failed: " + ex.Message);
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
         }
     }

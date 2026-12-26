@@ -1,6 +1,13 @@
 using System;
 using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
 using System.Windows.Forms;
+using OmenBatteryManager.Service;
 using OmenBatteryManager.Shared;
 using OmenBatteryManager.TrayApp;
 
@@ -440,10 +447,200 @@ namespace OmenBatteryManager.Tests
             AssertEqual(true, HpWmiController.IsNormalOrChargingMode("Normal"), "IsNormalOrChargingMode(Normal)");
             AssertEqual(true, HpWmiController.IsNormalOrChargingMode("Charging"), "IsNormalOrChargingMode(Charging)");
             AssertEqual(false, HpWmiController.IsNormalOrChargingMode("Inhibit"), "IsNormalOrChargingMode(Inhibit)");
+            AssertEqual(true, HpWmiController.IsNonInhibitedOperationalMode("Normal"), "IsNonInhibitedOperationalMode(Normal)");
+            AssertEqual(true, HpWmiController.IsNonInhibitedOperationalMode("Charging"), "IsNonInhibitedOperationalMode(Charging)");
+            AssertEqual(true, HpWmiController.IsNonInhibitedOperationalMode("Discharge"), "IsNonInhibitedOperationalMode(Discharge)");
+            AssertEqual(false, HpWmiController.IsNonInhibitedOperationalMode("Inhibit"), "IsNonInhibitedOperationalMode(Inhibit)");
+            AssertEqual(false, HpWmiController.IsNonInhibitedOperationalMode("Shipping"), "IsNonInhibitedOperationalMode(Shipping)");
+            AssertEqual(false, HpWmiController.IsNonInhibitedOperationalMode("Unknown"), "IsNonInhibitedOperationalMode(Unknown)");
 
             string biosErr;
             AssertEqual(false, HpWmiController.SetBiosBatterySetting("Arbitrary BIOS Key", "Enable", out biosErr), "BIOS allowlist rejects arbitrary key");
             AssertEqual(false, HpWmiController.SetBiosBatterySetting("Adaptive Battery Extender", "InvalidVal", out biosErr), "BIOS allowlist rejects invalid value");
+        }
+
+        private static string SendRawPipeLine(string pipeName, string lineToSend)
+        {
+            using (NamedPipeClientStream cli = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut))
+            {
+                cli.Connect(2000);
+                using (StreamWriter w = new StreamWriter(cli, new UTF8Encoding(false), 4096, true))
+                using (StreamReader r = new StreamReader(cli, Encoding.UTF8, false, 4096, true))
+                {
+                    if (lineToSend != null)
+                    {
+                        w.WriteLine(lineToSend);
+                        w.Flush();
+                    }
+                    return r.ReadLine();
+                }
+            }
+        }
+
+        private static void TestServicePipeSecurityAndIpc()
+        {
+            // 1. Verify PipeSecurity ACL rules directly
+            PipeSecurity ps = OmenBatteryService.CreatePipeSecurity();
+            AuthorizationRuleCollection rules = ps.GetAccessRules(true, false, typeof(SecurityIdentifier));
+            SecurityIdentifier networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
+            SecurityIdentifier systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            SecurityIdentifier adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            SecurityIdentifier authUsersSid = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+
+            bool hasNetworkDeny = false;
+            bool hasSystemFull = false;
+            bool hasAdminsFull = false;
+            bool hasAuthReadWriteOnly = false;
+            bool authHasCreateNewInstance = false;
+
+            foreach (PipeAccessRule rule in rules)
+            {
+                if (rule.IdentityReference.Equals(networkSid) &&
+                    rule.AccessControlType == AccessControlType.Deny &&
+                    (rule.PipeAccessRights & PipeAccessRights.FullControl) == PipeAccessRights.FullControl)
+                {
+                    hasNetworkDeny = true;
+                }
+                if (rule.IdentityReference.Equals(systemSid) &&
+                    rule.AccessControlType == AccessControlType.Allow &&
+                    (rule.PipeAccessRights & PipeAccessRights.FullControl) == PipeAccessRights.FullControl)
+                {
+                    hasSystemFull = true;
+                }
+                if (rule.IdentityReference.Equals(adminsSid) &&
+                    rule.AccessControlType == AccessControlType.Allow &&
+                    (rule.PipeAccessRights & PipeAccessRights.FullControl) == PipeAccessRights.FullControl)
+                {
+                    hasAdminsFull = true;
+                }
+                if (rule.IdentityReference.Equals(authUsersSid) &&
+                    rule.AccessControlType == AccessControlType.Allow)
+                {
+                    if ((rule.PipeAccessRights & PipeAccessRights.ReadWrite) == PipeAccessRights.ReadWrite)
+                    {
+                        hasAuthReadWriteOnly = true;
+                    }
+                    if ((rule.PipeAccessRights & PipeAccessRights.CreateNewInstance) != 0)
+                    {
+                        authHasCreateNewInstance = true;
+                    }
+                }
+            }
+
+            AssertEqual(true, hasNetworkDeny, "PipeSecurity denies NetworkSid FullControl");
+            AssertEqual(true, hasSystemFull, "PipeSecurity allows LocalSystem FullControl");
+            AssertEqual(true, hasAdminsFull, "PipeSecurity allows Administrators FullControl");
+            AssertEqual(true, hasAuthReadWriteOnly, "PipeSecurity allows AuthenticatedUsers ReadWrite");
+            AssertEqual(false, authHasCreateNewInstance, "PipeSecurity does NOT grant AuthenticatedUsers CreateNewInstance");
+
+            // 2. Verify multi-instance pipe creation works under current user (--console regression test)
+            string multiPipe = "OmenBattMultiTest_" + Guid.NewGuid().ToString("N");
+            bool multiOk = false;
+            try
+            {
+                using (NamedPipeServerStream s1 = new NamedPipeServerStream(multiPipe, PipeDirection.InOut, 4, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, ps))
+                using (NamedPipeServerStream s2 = new NamedPipeServerStream(multiPipe, PipeDirection.InOut, 4, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, ps))
+                {
+                    multiOk = (s1 != null && s2 != null);
+                }
+            }
+            catch
+            {
+                multiOk = false;
+            }
+            AssertEqual(true, multiOk, "PipeSecurity allows multi-instance pipe server for current process owner");
+
+            // 3. Verify ReadBoundedLine helper (normal, CRLF, EOF, oversized truncation)
+            bool trunc;
+            using (MemoryStream ms = new MemoryStream(Encoding.UTF8.GetBytes("{\"Action\":\"get_status\"}\r\n")))
+            using (StreamReader sr = new StreamReader(ms, Encoding.UTF8))
+            {
+                string line = OmenBatteryService.ReadBoundedLine(sr, 1024, out trunc);
+                AssertEqual("{\"Action\":\"get_status\"}", line, "ReadBoundedLine reads normal CRLF line");
+                AssertEqual(false, trunc, "ReadBoundedLine normal line not truncated");
+            }
+            using (MemoryStream ms = new MemoryStream(new byte[0]))
+            using (StreamReader sr = new StreamReader(ms, Encoding.UTF8))
+            {
+                string line = OmenBatteryService.ReadBoundedLine(sr, 1024, out trunc);
+                AssertEqual((string)null, line, "ReadBoundedLine returns null on immediate EOF");
+                AssertEqual(false, trunc, "ReadBoundedLine EOF not truncated");
+            }
+            using (MemoryStream ms = new MemoryStream(Encoding.UTF8.GetBytes(new string('A', 200) + "\n")))
+            using (StreamReader sr = new StreamReader(ms, Encoding.UTF8))
+            {
+                string line = OmenBatteryService.ReadBoundedLine(sr, 64, out trunc);
+                AssertEqual(true, trunc, "ReadBoundedLine flags oversized line as truncated");
+                AssertEqual(64, line.Length, "ReadBoundedLine caps length at maxChars");
+            }
+
+            // 4. Live OmenBatteryService pipe server end-to-end IPC test on isolated pipe name
+            string testPipe = "OmenBattSvcTest_" + Guid.NewGuid().ToString("N");
+            OmenBatteryService svc = new OmenBatteryService(testPipe);
+            svc.StartPipeOnlyForTest();
+            try
+            {
+                Thread.Sleep(150);
+
+                // 4a. Malformed JSON returns structured JSON error instead of dropping pipe
+                string badJsonRespStr = SendRawPipeLine(testPipe, "{not valid json!!!");
+                AssertTrue(!string.IsNullOrEmpty(badJsonRespStr), "Live pipe malformed JSON returns response");
+                StatusResponse badJsonResp = JsonHelper.Deserialize<StatusResponse>(badJsonRespStr);
+                AssertEqual(false, badJsonResp.Ok, "Live pipe malformed JSON sets Ok=false");
+                AssertTrue(badJsonResp.Error.IndexOf("inválida", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "Live pipe malformed JSON returns descriptive error");
+
+                // 4b. Immediate EOF disconnect does not crash or stall server
+                using (NamedPipeClientStream eofCli = new NamedPipeClientStream(".", testPipe, PipeDirection.InOut))
+                {
+                    eofCli.Connect(2000);
+                }
+                Thread.Sleep(80);
+
+                // 4c. Oversized >64KB line returns structured error without OOM
+                string hugeLine = new string('X', 70000);
+                string hugeRespStr = SendRawPipeLine(testPipe, hugeLine);
+                AssertTrue(!string.IsNullOrEmpty(hugeRespStr), "Live pipe oversized request returns response");
+                StatusResponse hugeResp = JsonHelper.Deserialize<StatusResponse>(hugeRespStr);
+                AssertEqual(false, hugeResp.Ok, "Live pipe oversized request sets Ok=false");
+                AssertTrue(hugeResp.Error.IndexOf("grande", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "Live pipe oversized request reports size limit");
+
+                // 4d. Unknown action returns structured error and confirms server stays responsive across multiple requests
+                string unkRespStr = SendRawPipeLine(testPipe, "{\"Action\":\"nonexistent_action_xyz\"}");
+                StatusResponse unkResp = JsonHelper.Deserialize<StatusResponse>(unkRespStr);
+                AssertEqual(false, unkResp.Ok, "Live pipe unknown action sets Ok=false");
+                AssertTrue(unkResp.Error.IndexOf("desconocida", StringComparison.OrdinalIgnoreCase) >= 0,
+                    "Live pipe unknown action reports error");
+            }
+            finally
+            {
+                svc.StopCore();
+                // Verify StopCore idempotency and SignalWake safety after disposal
+                svc.StopCore();
+                svc.SignalWake();
+                AssertTrue(true, "OmenBatteryService StopCore() is idempotent and SignalWake() after stop is safe");
+            }
+        }
+
+        private static void TestTrayHelpersAndRaceGuards()
+        {
+            // Stale poll sequence dropping (prevents in-flight get_status from reverting UI during set_config)
+            AssertEqual(true, TrayAppContext.ShouldDropStalePoll(true, 10, 9, 11), "Drop get_status started before pending mutation");
+            AssertEqual(true, TrayAppContext.ShouldDropStalePoll(true, 8, 9, 5), "Drop get_status older than lastAppliedSeq");
+            AssertEqual(false, TrayAppContext.ShouldDropStalePoll(true, 12, 9, 11), "Accept get_status started after latest mutation");
+            AssertEqual(false, TrayAppContext.ShouldDropStalePoll(false, 10, 11, 12), "Never drop explicit mutation response");
+
+            // UserGpuPreferences boundary regex & safe path display
+            AssertEqual(true, FlyoutForm.IsHighPerfGpuPreferenceValue("GpuPreference=2;"), "Detect GpuPreference=2;");
+            AssertEqual(true, FlyoutForm.IsHighPerfGpuPreferenceValue("DirectX=1;gpupreference=2;Swap=0;"), "Detect lowercase gpupreference=2 with delimiters");
+            AssertEqual(false, FlyoutForm.IsHighPerfGpuPreferenceValue("GpuPreference=20;"), "Ignore GpuPreference=20");
+            AssertEqual(false, FlyoutForm.IsHighPerfGpuPreferenceValue("MyGpuPreference=2;"), "Ignore MyGpuPreference=2");
+            AssertEqual("DirectX=1;GpuPreference=1;Swap=0;",
+                FlyoutForm.RewriteHighPerfToPowerSaving("DirectX=1;gpupreference=2;Swap=0;"),
+                "RewriteHighPerfToPowerSaving preserves surrounding settings");
+            AssertEqual("app.exe", FlyoutForm.SafeDisplayPathName(@"C:\Program Files\Demo\app.exe"), "SafeDisplayPathName normal path");
+            AssertEqual("bad|path<name>*?", FlyoutForm.SafeDisplayPathName("bad|path<name>*?"), "SafeDisplayPathName survives invalid path chars");
         }
 
         private static void TestFlyoutUiStateMatrix()
@@ -664,6 +861,8 @@ namespace OmenBatteryManager.Tests
             TestGpuNonBlockingRead();
             TestGpuStateClassificationAndProtection();
             TestHpWmiPureHelpers();
+            TestServicePipeSecurityAndIpc();
+            TestTrayHelpersAndRaceGuards();
             TestFlyoutUiStateMatrix();
 
             if (args != null && args.Length >= 2 && args[0] == "--render-preview")

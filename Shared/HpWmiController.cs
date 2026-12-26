@@ -109,6 +109,12 @@ namespace OmenBatteryManager.Shared
                    string.Equals(mode, "Charging", StringComparison.Ordinal);
         }
 
+        public static bool IsNonInhibitedOperationalMode(string mode)
+        {
+            return IsNormalOrChargingMode(mode) ||
+                   string.Equals(mode, "Discharge", StringComparison.Ordinal);
+        }
+
         public static string InterpretEcMode(byte[] data)
         {
             if (data == null || data.Length < 1) return "Unknown";
@@ -269,10 +275,10 @@ namespace OmenBatteryManager.Shared
 
                 bool verified = inhibit
                     ? string.Equals(readBack.Mode, "Inhibit", StringComparison.Ordinal)
-                    : IsNormalOrChargingMode(readBack.Mode);
+                    : IsNonInhibitedOperationalMode(readBack.Mode);
                 if (!verified)
                 {
-                    string expectedMode = inhibit ? "Inhibit" : "Normal/Charging";
+                    string expectedMode = inhibit ? "Inhibit" : "Normal/Charging/Discharge";
                     readBack.Ok = false;
                     readBack.Error = string.Format(
                         "El EC no cambió al modo solicitado '{0}'. Lectura GBCO tras escritura: [{1}] (modo='{2}').",
@@ -410,6 +416,11 @@ namespace OmenBatteryManager.Shared
                     inParams["Password"] = "";
 
                     outParams = iface.InvokeMethod("SetBIOSSetting", inParams, null);
+                    if (outParams == null || outParams["Return"] == null)
+                    {
+                        error = string.Format("SetBIOSSetting no devolvió código de retorno para '{0}'='{1}'.", name, value);
+                        return false;
+                    }
                     uint ret = Convert.ToUInt32(outParams["Return"]);
                     _lastBiosReadUtc = DateTime.MinValue;
                     _cachedBios = null;
@@ -552,10 +563,7 @@ namespace OmenBatteryManager.Shared
                             if (key != null)
                             {
                                 object v = key.GetValue("HiberbootEnabled");
-                                if (v != null)
-                                {
-                                    _cachedFastStartup = (Convert.ToInt32(v) == 1);
-                                }
+                                _cachedFastStartup = (v != null && Convert.ToInt32(v) == 1);
                             }
                         }
                     }

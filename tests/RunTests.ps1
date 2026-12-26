@@ -12,6 +12,7 @@ $outExe = Join-Path $testsDir 'UnitTests.exe'
     /reference:System.Core.dll `
     /reference:System.Drawing.dll `
     /reference:System.Management.dll `
+    /reference:System.ServiceProcess.dll `
     /reference:System.Windows.Forms.dll `
     /reference:System.Web.Extensions.dll `
     (Join-Path $root 'Shared\Models.cs') `
@@ -19,6 +20,7 @@ $outExe = Join-Path $testsDir 'UnitTests.exe'
     (Join-Path $root 'Shared\GpuPowerController.cs') `
     (Join-Path $root 'Shared\RuntimeEstimator.cs') `
     (Join-Path $root 'Shared\PowerSaverController.cs') `
+    (Join-Path $root 'Service\OmenBatteryService.cs') `
     (Join-Path $root 'TrayApp\DisplayPowerHelper.cs') `
     (Join-Path $root 'TrayApp\OmenBatteryTray.cs') `
     (Join-Path $testsDir 'UnitTests.cs')

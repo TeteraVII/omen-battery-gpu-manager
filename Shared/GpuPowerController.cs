@@ -591,7 +591,7 @@ namespace OmenBatteryManager.Shared
                 gs.ActiveProcesses = _cachedProcs;
                 gs.ProcessNote = _cachedProcNote;
             }
-            else if (gs.StateCode == "D3cold" || gs.IsDisabledPnp)
+            else if (gs.GpuPowerState != 1 || gs.IsDisabledPnp)
             {
                 _procScanGeneration++;
                 _cachedProcs = new GpuProcessInfo[0];

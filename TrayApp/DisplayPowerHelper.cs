@@ -214,8 +214,9 @@ namespace OmenBatteryManager.TrayApp
             try
             {
                 using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"\\.\root\wmi", "SELECT CurrentBrightness FROM WmiMonitorBrightness"))
+                using (ManagementObjectCollection col = s.Get())
                 {
-                    foreach (ManagementObject mo in s.Get())
+                    foreach (ManagementObject mo in col)
                     {
                         using (mo)
                         {
@@ -239,9 +240,10 @@ namespace OmenBatteryManager.TrayApp
             try
             {
                 using (ManagementObjectSearcher s = new ManagementObjectSearcher(@"\\.\root\wmi", "SELECT * FROM WmiMonitorBrightnessMethods"))
+                using (ManagementObjectCollection col = s.Get())
                 {
                     bool found = false;
-                    foreach (ManagementObject mo in s.Get())
+                    foreach (ManagementObject mo in col)
                     {
                         using (mo)
                         {

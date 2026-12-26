@@ -34,7 +34,11 @@ namespace OmenBatteryManager.Service
         [DllImport("powrprof.dll")]
         private static extern uint PowerUnregisterSuspendResumeNotification(IntPtr registrationHandle);
 
+        private const int MaxIpcLineChars = 65536;
+
         private readonly object StateLock = new object();
+        private readonly object EvalLock = new object();
+        private readonly string _pipeName;
         private volatile bool _running = false;
         private Thread _evalThread;
         private Thread _pipeThread;
@@ -53,11 +57,35 @@ namespace OmenBatteryManager.Service
         private string _lastAction = "Iniciado";
 
         public OmenBatteryService()
+            : this(Constants.PipeName)
         {
+        }
+
+        internal OmenBatteryService(string pipeName)
+        {
+            _pipeName = string.IsNullOrEmpty(pipeName) ? Constants.PipeName : pipeName;
             ServiceName = Constants.ServiceName;
             CanHandlePowerEvent = true;
             CanShutdown = true;
             CanStop = true;
+        }
+
+        internal void SignalWake()
+        {
+            try
+            {
+                AutoResetEvent ev = _wakeEvent;
+                if (ev != null)
+                {
+                    ev.Set();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch
+            {
+            }
         }
 
         protected override void OnStart(string[] args)
@@ -103,7 +131,7 @@ namespace OmenBatteryManager.Service
                     {
                         _forceSyncAfterResume = true;
                     }
-                    _wakeEvent.Set();
+                    SignalWake();
                 }
             }
             catch (Exception ex)
@@ -156,39 +184,59 @@ namespace OmenBatteryManager.Service
                         _forceSyncAfterResume = true;
                     }
                 }
-                _wakeEvent.Set();
+                SignalWake();
             }
             return base.OnPowerEvent(powerStatus);
         }
 
         public void StartCore()
         {
-            _config = ConfigStore.Load();
+            StartCoreInternal(true, true);
+        }
+
+        internal void StartPipeOnlyForTest()
+        {
+            StartCoreInternal(false, false);
+        }
+
+        private void StartCoreInternal(bool startEvalLoop, bool registerPowerNotifications)
+        {
+            if (_wakeEvent == null)
+            {
+                _wakeEvent = new AutoResetEvent(false);
+            }
+            _config = startEvalLoop ? ConfigStore.Load() : new AppConfig();
             _forceApplyAutoOverlay = _config.AutoPowerProfileEnabled;
             _lastStatus = new StatusResponse();
             _lastStatus.Config = _config.Clone();
             _running = true;
 
-            try
+            if (registerPowerNotifications)
             {
-                _suspendCallback = new DeviceNotifyCallbackRoutine(OnSuspendResumeCallback);
-                DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS param = new DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS();
-                param.Callback = _suspendCallback;
-                param.Context = IntPtr.Zero;
-                uint rc = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, ref param, out _suspendNotifyHandle);
-                Logger.Write(string.Format("PowerRegisterSuspendResumeNotification rc={0} handle=0x{1:X}", rc, _suspendNotifyHandle.ToInt64()));
-            }
-            catch (Exception ex)
-            {
-                Logger.Write("PowerRegisterSuspendResumeNotification error: " + ex.Message);
+                try
+                {
+                    _suspendCallback = new DeviceNotifyCallbackRoutine(OnSuspendResumeCallback);
+                    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS param = new DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS();
+                    param.Callback = _suspendCallback;
+                    param.Context = IntPtr.Zero;
+                    uint rc = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, ref param, out _suspendNotifyHandle);
+                    Logger.Write(string.Format("PowerRegisterSuspendResumeNotification rc={0} handle=0x{1:X}", rc, _suspendNotifyHandle.ToInt64()));
+                }
+                catch (Exception ex)
+                {
+                    Logger.Write("PowerRegisterSuspendResumeNotification error: " + ex.Message);
+                }
             }
 
-            Logger.Write(string.Format("Servicio iniciado. LimitEnabled={0}, MaxLimit={1}%, Hysteresis={2}%, OneTimeFullCharge={3}",
-                _config.LimitEnabled, _config.MaxLimit, _config.Hysteresis, _config.OneTimeFullCharge));
+            if (startEvalLoop)
+            {
+                Logger.Write(string.Format("Servicio iniciado. LimitEnabled={0}, MaxLimit={1}%, Hysteresis={2}%, OneTimeFullCharge={3}",
+                    _config.LimitEnabled, _config.MaxLimit, _config.Hysteresis, _config.OneTimeFullCharge));
 
-            _evalThread = new Thread(EvalLoop);
-            _evalThread.IsBackground = true;
-            _evalThread.Start();
+                _evalThread = new Thread(EvalLoop);
+                _evalThread.IsBackground = true;
+                _evalThread.Start();
+            }
 
             _pipeThread = new Thread(PipeServerLoop);
             _pipeThread.IsBackground = true;
@@ -197,8 +245,12 @@ namespace OmenBatteryManager.Service
 
         public void StopCore()
         {
+            if (!_running && _evalThread == null && _pipeThread == null && _suspendNotifyHandle == IntPtr.Zero)
+            {
+                return;
+            }
             _running = false;
-            try { _wakeEvent.Set(); } catch { }
+            SignalWake();
             if (_suspendNotifyHandle != IntPtr.Zero)
             {
                 try
@@ -217,6 +269,7 @@ namespace OmenBatteryManager.Service
                 }
             }
             catch { }
+            _evalThread = null;
             try
             {
                 if (_pipeThread != null && _pipeThread.IsAlive)
@@ -225,9 +278,12 @@ namespace OmenBatteryManager.Service
                 }
             }
             catch { }
-            if (evalExited)
+            _pipeThread = null;
+            if (evalExited && _wakeEvent != null)
             {
-                try { _wakeEvent.Close(); } catch { }
+                AutoResetEvent ev = _wakeEvent;
+                _wakeEvent = null;
+                try { ev.Close(); } catch { }
             }
             Logger.Write("Servicio detenido.");
         }
@@ -244,16 +300,32 @@ namespace OmenBatteryManager.Service
                 {
                     Logger.Write("EvalLoop error: " + ex.Message);
                 }
-                _wakeEvent.WaitOne(15000);
+                AutoResetEvent ev = _wakeEvent;
+                if (ev == null || !_running) break;
+                try { ev.WaitOne(15000); }
+                catch (ObjectDisposedException) { break; }
             }
         }
 
         private StatusResponse EvaluateAndApply(bool allowEcWrite, bool includeGpuProcesses)
         {
-            return EvaluateAndApply(allowEcWrite, includeGpuProcesses, false);
+            return EvaluateAndApply(allowEcWrite, includeGpuProcesses, false, false);
         }
 
         private StatusResponse EvaluateAndApply(bool allowEcWrite, bool includeGpuProcesses, bool forceRefresh)
+        {
+            return EvaluateAndApply(allowEcWrite, includeGpuProcesses, forceRefresh, false);
+        }
+
+        private StatusResponse EvaluateAndApply(bool allowEcWrite, bool includeGpuProcesses, bool forceRefresh, bool syncGpuScan)
+        {
+            lock (EvalLock)
+            {
+                return EvaluateAndApplyLocked(allowEcWrite, includeGpuProcesses, forceRefresh, syncGpuScan);
+            }
+        }
+
+        private StatusResponse EvaluateAndApplyLocked(bool allowEcWrite, bool includeGpuProcesses, bool forceRefresh, bool syncGpuScan)
         {
             TelemetryResult tel = HpWmiController.ReadBatteryTelemetry(!forceRefresh);
             EcResult ec = HpWmiController.ReadEcChargeOverride();
@@ -316,7 +388,7 @@ namespace OmenBatteryManager.Service
                 if (desiredInhibit.HasValue && tel.AcOnline)
                 {
                     bool isInhibited = string.Equals(ec.Mode, "Inhibit", StringComparison.Ordinal);
-                    bool isNormalOrCharging = HpWmiController.IsNormalOrChargingMode(ec.Mode);
+                    bool isNonInhibited = HpWmiController.IsNonInhibitedOperationalMode(ec.Mode);
 
                     if (desiredInhibit.Value)
                     {
@@ -342,7 +414,7 @@ namespace OmenBatteryManager.Service
                     }
                     else
                     {
-                        if (isInhibited || !isNormalOrCharging)
+                        if (isInhibited || !isNonInhibited)
                         {
                             EcResult writeRes = HpWmiController.SetEcChargeMode(false);
                             if (writeRes.Ok)
@@ -364,7 +436,7 @@ namespace OmenBatteryManager.Service
 
                 lock (StateLock)
                 {
-                    if (forceNormal && HpWmiController.IsNormalOrChargingMode(ec.Mode))
+                    if (forceNormal && HpWmiController.IsNonInhibitedOperationalMode(ec.Mode))
                     {
                         _forceNormalOnRaise = false;
                     }
@@ -416,7 +488,7 @@ namespace OmenBatteryManager.Service
                 }
             }
 
-            GpuStatus gpu = GpuPowerController.ReadGpuStatus(includeGpuProcesses, forceRefresh, false);
+            GpuStatus gpu = GpuPowerController.ReadGpuStatus(includeGpuProcesses, forceRefresh, syncGpuScan);
             RuntimeEstimate runtime = _runtimeEstimator.UpdateAndEstimate(tel, cfgCopy, ec.Mode);
             PowerSaverStatus powerSaver = PowerSaverController.ReadStatus(tel.EnergySaverActive, tel.FastStartupEnabled);
 
@@ -457,7 +529,7 @@ namespace OmenBatteryManager.Service
             return resp;
         }
 
-        private PipeSecurity CreatePipeSecurity()
+        internal static PipeSecurity CreatePipeSecurity()
         {
             PipeSecurity ps = new PipeSecurity();
             SecurityIdentifier networkSid = new SecurityIdentifier(WellKnownSidType.NetworkSid, null);
@@ -469,8 +541,68 @@ namespace OmenBatteryManager.Service
             ps.AddAccessRule(new PipeAccessRule(networkSid, PipeAccessRights.FullControl, AccessControlType.Deny));
             ps.AddAccessRule(new PipeAccessRule(systemSid, PipeAccessRights.FullControl, AccessControlType.Allow));
             ps.AddAccessRule(new PipeAccessRule(adminsSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            try
+            {
+                using (WindowsIdentity currentId = WindowsIdentity.GetCurrent())
+                {
+                    if (currentId != null && currentId.User != null &&
+                        currentId.User != systemSid && currentId.User != adminsSid)
+                    {
+                        // Needed so --console / non-LocalSystem runs can create multiple pipe server instances.
+                        // Under LocalSystem service, currentId.User == systemSid so no extra SID is added.
+                        ps.AddAccessRule(new PipeAccessRule(currentId.User, PipeAccessRights.FullControl, AccessControlType.Allow));
+                    }
+                }
+            }
+            catch
+            {
+            }
             ps.AddAccessRule(new PipeAccessRule(authUsersSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
             return ps;
+        }
+
+        internal static string ReadBoundedLine(StreamReader reader, int maxChars, out bool truncated)
+        {
+            truncated = false;
+            if (reader == null) return null;
+            StringBuilder sb = new StringBuilder();
+            bool sawAnyChar = false;
+            while (true)
+            {
+                int ch = reader.Read();
+                if (ch == -1)
+                {
+                    return sawAnyChar ? sb.ToString() : null;
+                }
+                sawAnyChar = true;
+                if (ch == '\n')
+                {
+                    break;
+                }
+                if (ch == '\r')
+                {
+                    if (reader.Peek() == '\n')
+                    {
+                        reader.Read();
+                    }
+                    break;
+                }
+                if (sb.Length >= maxChars)
+                {
+                    truncated = true;
+                    // Drain up to a modest cap or EOF so the client can read our error cleanly.
+                    int drained = 0;
+                    while (drained < maxChars)
+                    {
+                        int d = reader.Read();
+                        if (d == -1 || d == '\n') break;
+                        drained++;
+                    }
+                    return sb.ToString();
+                }
+                sb.Append((char)ch);
+            }
+            return sb.ToString();
         }
 
         private void PipeServerLoop()
@@ -482,7 +614,7 @@ namespace OmenBatteryManager.Service
                 try
                 {
                     server = new NamedPipeServerStream(
-                        Constants.PipeName,
+                        _pipeName,
                         PipeDirection.InOut,
                         4,
                         PipeTransmissionMode.Byte,
@@ -533,9 +665,22 @@ namespace OmenBatteryManager.Service
                     using (StreamReader reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, true))
                     using (StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true))
                     {
-                        string line = reader.ReadLine();
+                        bool truncated;
+                        string line = ReadBoundedLine(reader, MaxIpcLineChars, out truncated);
+                        if (line == null && !truncated)
+                        {
+                            // Client disconnected immediately without sending a request.
+                            return;
+                        }
+
                         StatusResponse resp;
-                        if (string.IsNullOrEmpty(line))
+                        if (truncated)
+                        {
+                            resp = new StatusResponse();
+                            resp.Ok = false;
+                            resp.Error = "Solicitud IPC demasiado grande (máx. 64 KB).";
+                        }
+                        else if (string.IsNullOrEmpty(line.Trim()))
                         {
                             resp = EvaluateAndApply(false, false);
                         }
@@ -589,7 +734,7 @@ namespace OmenBatteryManager.Service
                     TelemetryResult tel = HpWmiController.ReadBatteryTelemetry(true);
                     if (cached.AcOnline != tel.AcOnline)
                     {
-                        _wakeEvent.Set();
+                        SignalWake();
                     }
                     string effectiveEcMode = (!tel.AcOnline && string.Equals(cached.EcMode, "Inhibit", StringComparison.OrdinalIgnoreCase))
                         ? "Normal"
@@ -689,7 +834,7 @@ namespace OmenBatteryManager.Service
                     Logger.Write(_lastAction);
                 }
                 StatusResponse resp = EvaluateAndApply(true, false);
-                _wakeEvent.Set();
+                SignalWake();
                 return resp;
             }
             else if (action == "set_power_saver")
@@ -856,7 +1001,7 @@ namespace OmenBatteryManager.Service
             {
                 string summary = GpuPowerController.KillSafeUserProcesses(req.Pids);
                 Thread.Sleep(400);
-                StatusResponse resp = EvaluateAndApply(false, true);
+                StatusResponse resp = EvaluateAndApply(false, true, true, true);
                 resp.LastAction = summary;
                 lock (StateLock) { _lastAction = summary; }
                 return resp;

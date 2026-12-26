@@ -37,7 +37,12 @@ $elevatedScript = @"
 function L(`$s) { [void]`$log.AppendLine(`$s) }
 
 try {
-    L "=== STOP EXISTING SERVICE ==="
+    L "=== STOP EXISTING TRAY & SERVICE ==="
+    Get-Process -Name 'OmenBatteryTray' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    for (`$i = 0; `$i -lt 20; `$i++) {
+        if (-not (Get-Process -Name 'OmenBatteryTray' -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 150
+    }
     `$svc = Get-Service -Name '$serviceName' -ErrorAction SilentlyContinue
     if (`$svc) {
         if (`$svc.Status -ne 'Stopped') {
@@ -58,13 +63,17 @@ try {
         if (-not (Get-Process -Name 'OmenBatteryService' -ErrorAction SilentlyContinue)) { break }
         Start-Sleep -Milliseconds 250
     }
+    if (Get-Process -Name 'OmenBatteryService' -ErrorAction SilentlyContinue) {
+        Get-Process -Name 'OmenBatteryService' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
 
     L "=== COPY BINARIES ==="
     if (-not (Test-Path '$installDir')) {
-        New-Item -ItemType Directory -Path '$installDir' -Force | Out-Null
+        New-Item -ItemType Directory -Path '$installDir' -Force -ErrorAction Stop | Out-Null
     }
-    Copy-Item -Path '$escSvcSrc' -Destination '$installDir\OmenBatteryService.exe' -Force
-    Copy-Item -Path '$escTraySrc' -Destination '$installDir\OmenBatteryTray.exe' -Force
+    Copy-Item -Path '$escSvcSrc' -Destination '$installDir\OmenBatteryService.exe' -Force -ErrorAction Stop
+    Copy-Item -Path '$escTraySrc' -Destination '$installDir\OmenBatteryTray.exe' -Force -ErrorAction Stop
     L "Copied to $installDir"
 
     L "=== RUN LIVE SELF-TEST ==="
@@ -95,7 +104,11 @@ try {
 
 $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($elevatedScript))
 Write-Host "Solicitando elevación UAC para ejecutar el self-test e instalar el servicio..." -ForegroundColor Yellow
-$proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $b64)
+try {
+    $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $b64)
+} catch {
+    throw "Elevación UAC cancelada o no disponible: $($_.Exception.Message)"
+}
 
 Write-Host "`n=== RESULTADO SELF-TEST ===" -ForegroundColor Cyan
 if (Test-Path $selfTestLog) {

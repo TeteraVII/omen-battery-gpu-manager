@@ -29,6 +29,7 @@ namespace OmenBatteryManager.TrayApp
         private bool _pendingRefresh = false;
         private long _requestSeq = 0;
         private long _lastAppliedSeq = 0;
+        private long _latestMutationSeq = 0;
         private string _lastIconKey = "";
         private string _lastTooltip = "";
 
@@ -274,11 +275,20 @@ namespace OmenBatteryManager.TrayApp
             SendRequestAsync(req);
         }
 
+        public static bool ShouldDropStalePoll(bool isGetStatus, long seq, long lastAppliedSeq, long latestMutationSeq)
+        {
+            return isGetStatus && (seq < lastAppliedSeq || seq < latestMutationSeq);
+        }
+
         public void SendRequestAsync(IpcRequest req)
         {
             bool isGetStatus = (req != null && string.Equals(req.Action, "get_status", StringComparison.OrdinalIgnoreCase));
             if (isGetStatus) _pollInFlight = true;
             long seq = Interlocked.Increment(ref _requestSeq);
+            if (!isGetStatus)
+            {
+                Interlocked.Exchange(ref _latestMutationSeq, seq);
+            }
 
             ThreadPool.QueueUserWorkItem(delegate(object state)
             {
@@ -547,8 +557,9 @@ namespace OmenBatteryManager.TrayApp
         {
             if (isGetStatus) _pollInFlight = false;
 
-            // Drop stale background get_status responses that completed after a newer action
-            if (isGetStatus && seq < _lastAppliedSeq)
+            // Drop stale background get_status responses that started before a newer action or completed after one
+            long latestMut = Interlocked.Read(ref _latestMutationSeq);
+            if (ShouldDropStalePoll(isGetStatus, seq, _lastAppliedSeq, latestMut))
             {
                 if (_pendingRefresh)
                 {
@@ -791,6 +802,7 @@ namespace OmenBatteryManager.TrayApp
         private readonly TrayAppContext _ctx;
         private bool _updatingUi = false;
         private bool _allowClose = false;
+        private bool _suppressDeactivateHide = false;
         private StatusResponse _currentStatus = null;
         private int _activeTab = 0;
         private DateTime _localActionUntilUtc = DateTime.MinValue;
@@ -915,7 +927,10 @@ namespace OmenBatteryManager.TrayApp
             BuildUi();
             SelectTab(0);
 
-            Deactivate += delegate(object s, EventArgs e) { Hide(); };
+            Deactivate += delegate(object s, EventArgs e)
+            {
+                if (!_suppressDeactivateHide) Hide();
+            };
             KeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.KeyCode == Keys.Escape) Hide();
@@ -930,6 +945,28 @@ namespace OmenBatteryManager.TrayApp
 
             IntPtr h = this.Handle;
             if (h == IntPtr.Zero) { }
+        }
+
+        private DialogResult ShowOwnedMessageBox(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
+        {
+            _suppressDeactivateHide = true;
+            try
+            {
+                return MessageBox.Show(this, text, caption, buttons, icon);
+            }
+            finally
+            {
+                _suppressDeactivateHide = false;
+            }
+        }
+
+        private static void SetComboIndexIfChanged(ComboBox cmb, int idx)
+        {
+            if (cmb == null || idx < 0 || idx >= cmb.Items.Count) return;
+            if (cmb.SelectedIndex != idx)
+            {
+                cmb.SelectedIndex = idx;
+            }
         }
 
         private Panel CreateCard(int x, int y, int w, int h)
@@ -1097,7 +1134,7 @@ namespace OmenBatteryManager.TrayApp
                     }
                     else
                     {
-                        MessageBox.Show("Aún no existe el archivo de log.", "OMEN Battery Manager");
+                        ShowOwnedMessageBox("Aún no existe el archivo de log.", "OMEN Battery Manager", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                 }
                 catch { }
@@ -1766,25 +1803,25 @@ namespace OmenBatteryManager.TrayApp
             int targetDcHz = (_currentStatus != null && _currentStatus.Config != null) ? _currentStatus.Config.DcRefreshRateHz : 60;
             int targetAcHz = (_currentStatus != null && _currentStatus.Config != null) ? _currentStatus.Config.AcRefreshRateHz : 240;
 
-            if (di.AvailableHz != null && di.AvailableHz.Length > 0 && !ArraysEqual(_availableHz, di.AvailableHz))
+            if (di.AvailableHz != null && di.AvailableHz.Length > 0 &&
+                !ArraysEqual(_availableHz, di.AvailableHz) &&
+                !_cmbHzDc.DroppedDown && !_cmbHzAc.DroppedDown)
             {
                 _availableHz = di.AvailableHz;
                 bool prevUpdating = _updatingUi;
                 _updatingUi = true;
                 try
                 {
-                    if (!_cmbHzDc.DroppedDown)
+                    _cmbHzDc.Items.Clear();
+                    _cmbHzAc.Items.Clear();
+                    for (int i = 0; i < _availableHz.Length; i++)
                     {
-                        _cmbHzDc.Items.Clear();
-                        for (int i = 0; i < _availableHz.Length; i++) _cmbHzDc.Items.Add(_availableHz[i] + " Hz");
-                        _cmbHzDc.SelectedIndex = FindClosestIndex(_availableHz, targetDcHz);
+                        string lbl = _availableHz[i] + " Hz";
+                        _cmbHzDc.Items.Add(lbl);
+                        _cmbHzAc.Items.Add(lbl);
                     }
-                    if (!_cmbHzAc.DroppedDown)
-                    {
-                        _cmbHzAc.Items.Clear();
-                        for (int i = 0; i < _availableHz.Length; i++) _cmbHzAc.Items.Add(_availableHz[i] + " Hz");
-                        _cmbHzAc.SelectedIndex = FindClosestIndex(_availableHz, targetAcHz);
-                    }
+                    SetComboIndexIfChanged(_cmbHzDc, FindClosestIndex(_availableHz, targetDcHz));
+                    SetComboIndexIfChanged(_cmbHzAc, FindClosestIndex(_availableHz, targetAcHz));
                 }
                 finally
                 {
@@ -1913,7 +1950,8 @@ namespace OmenBatteryManager.TrayApp
             _btnGpuKillProcs.Click += delegate(object s, EventArgs e)
             {
                 if (_killablePids == null || _killablePids.Length == 0) return;
-                DialogResult dr = MessageBox.Show(
+                int[] pidsSnapshot = (int[])_killablePids.Clone();
+                DialogResult dr = ShowOwnedMessageBox(
                     "¿Cerrar las aplicaciones de usuario que están manteniendo activa la dGPU NVIDIA?",
                     "OMEN Battery & Power",
                     MessageBoxButtons.YesNo,
@@ -1922,7 +1960,7 @@ namespace OmenBatteryManager.TrayApp
                 {
                     IpcRequest req = new IpcRequest();
                     req.Action = "gpu_kill_pids";
-                    req.Pids = _killablePids;
+                    req.Pids = pidsSnapshot;
                     _ctx.SendRequestAsync(req);
                 }
             };
@@ -1967,7 +2005,7 @@ namespace OmenBatteryManager.TrayApp
                 bool isDis = (_currentStatus != null && _currentStatus.Gpu != null && _currentStatus.Gpu.IsDisabledPnp);
                 if (!isDis)
                 {
-                    DialogResult dr = MessageBox.Show(
+                    DialogResult dr = ShowOwnedMessageBox(
                         "¿Deshabilitar la dGPU NVIDIA por PnP (sin reiniciar)?\r\n\r\n" +
                         "Aviso: en varios portátiles HP OMEN/Victus, al deshabilitar PnP el puerto PCIe raíz se queda activo en D0 y puede aumentar el consumo en batería (+10–15 W respecto a D3cold).\r\n\r\n" +
                         "Es seguro y no persistente: se reactivará sola antes de suspender/apagar o al pulsar Encender dGPU.",
@@ -1986,6 +2024,34 @@ namespace OmenBatteryManager.TrayApp
             RefreshGpuPrefs();
         }
 
+        private static readonly Regex HighPerfPrefRegex =
+            new Regex(@"(?<=^|;)GpuPreference=2(?=;|$)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        public static bool IsHighPerfGpuPreferenceValue(string val)
+        {
+            return !string.IsNullOrEmpty(val) && HighPerfPrefRegex.IsMatch(val);
+        }
+
+        public static string RewriteHighPerfToPowerSaving(string val)
+        {
+            if (string.IsNullOrEmpty(val)) return val;
+            return HighPerfPrefRegex.Replace(val, "GpuPreference=1");
+        }
+
+        public static string SafeDisplayPathName(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            try
+            {
+                string fileName = Path.GetFileName(path);
+                return string.IsNullOrEmpty(fileName) ? path : fileName;
+            }
+            catch
+            {
+                return path;
+            }
+        }
+
         private List<string> FindForcedHighPerfApps()
         {
             List<string> hits = new List<string>();
@@ -1999,7 +2065,7 @@ namespace OmenBatteryManager.TrayApp
                         for (int i = 0; i < names.Length; i++)
                         {
                             string val = key.GetValue(names[i]) as string;
-                            if (!string.IsNullOrEmpty(val) && val.IndexOf("GpuPreference=2", StringComparison.OrdinalIgnoreCase) >= 0)
+                            if (IsHighPerfGpuPreferenceValue(val))
                             {
                                 hits.Add(names[i]);
                             }
@@ -2026,8 +2092,7 @@ namespace OmenBatteryManager.TrayApp
                 List<string> shortNames = new List<string>();
                 for (int i = 0; i < hits.Count; i++)
                 {
-                    try { shortNames.Add(Path.GetFileName(hits[i])); }
-                    catch { shortNames.Add(hits[i]); }
+                    shortNames.Add(SafeDisplayPathName(hits[i]));
                 }
                 _lblGpuPrefs.Text = "Forzadas en dGPU (" + hits.Count + "):\r\n" + string.Join(", ", shortNames.ToArray());
                 _lblGpuPrefs.ForeColor = AmberColor;
@@ -2042,9 +2107,9 @@ namespace OmenBatteryManager.TrayApp
             StringBuilder namesList = new StringBuilder();
             for (int i = 0; i < hits.Count; i++)
             {
-                namesList.AppendLine("- " + Path.GetFileName(hits[i]));
+                namesList.AppendLine("- " + SafeDisplayPathName(hits[i]));
             }
-            DialogResult dr = MessageBox.Show(
+            DialogResult dr = ShowOwnedMessageBox(
                 "¿Cambiar estas apps de Alto rendimiento (dGPU NVIDIA) a Ahorro de energía (iGPU)?\r\n\r\n" + namesList.ToString(),
                 "Optimizar preferencias de gráficos",
                 MessageBoxButtons.YesNo,
@@ -2062,7 +2127,7 @@ namespace OmenBatteryManager.TrayApp
                             string oldVal = key.GetValue(hits[i]) as string;
                             if (!string.IsNullOrEmpty(oldVal))
                             {
-                                string newVal = Regex.Replace(oldVal, "GpuPreference=2", "GpuPreference=1", RegexOptions.IgnoreCase);
+                                string newVal = RewriteHighPerfToPowerSaving(oldVal);
                                 key.SetValue(hits[i], newVal, RegistryValueKind.String);
                             }
                         }
@@ -2072,7 +2137,7 @@ namespace OmenBatteryManager.TrayApp
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Error al actualizar registro: " + ex.Message, "OMEN Battery & Power");
+                ShowOwnedMessageBox("Error al actualizar registro: " + ex.Message, "OMEN Battery & Power", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             RefreshGpuPrefs();
         }
@@ -2306,11 +2371,11 @@ namespace OmenBatteryManager.TrayApp
 
                     if (!_cmbMaxCpuDc.DroppedDown)
                     {
-                        _cmbMaxCpuDc.SelectedIndex = FindClosestIndex(MaxCpuOptions, ps.MaxCpuStateDc);
+                        SetComboIndexIfChanged(_cmbMaxCpuDc, FindClosestIndex(MaxCpuOptions, ps.MaxCpuStateDc));
                     }
                     if (!_cmbEnergySaverDc.DroppedDown)
                     {
-                        _cmbEnergySaverDc.SelectedIndex = FindClosestIndex(EnergySaverOptions, ps.EnergySaverDcThreshold);
+                        SetComboIndexIfChanged(_cmbEnergySaverDc, FindClosestIndex(EnergySaverOptions, ps.EnergySaverDcThreshold));
                     }
 
                     _lblEnergySaverLive.Text = ps.EnergySaverActive ? "Ahorro Win: ACTIVO" : "Ahorro Win: Inactivo";
@@ -2326,38 +2391,38 @@ namespace OmenBatteryManager.TrayApp
                 if (!_cmbOverlayDc.DroppedDown)
                 {
                     int idx = Array.IndexOf(OverlayOptionKeys, resp.Config.DcPowerOverlay);
-                    _cmbOverlayDc.SelectedIndex = idx >= 0 ? idx : 0;
+                    SetComboIndexIfChanged(_cmbOverlayDc, idx >= 0 ? idx : 0);
                 }
                 if (!_cmbOverlayAc.DroppedDown)
                 {
                     int idx = Array.IndexOf(OverlayOptionKeys, resp.Config.AcPowerOverlay);
-                    _cmbOverlayAc.SelectedIndex = idx >= 0 ? idx : 1;
+                    SetComboIndexIfChanged(_cmbOverlayAc, idx >= 0 ? idx : 1);
                 }
 
                 _chkAutoHz.Checked = resp.Config.AutoRefreshRateEnabled;
                 if (!_cmbHzDc.DroppedDown && _cmbHzDc.Items.Count > 0)
                 {
-                    _cmbHzDc.SelectedIndex = FindClosestIndex(_availableHz, resp.Config.DcRefreshRateHz);
+                    SetComboIndexIfChanged(_cmbHzDc, FindClosestIndex(_availableHz, resp.Config.DcRefreshRateHz));
                 }
                 if (!_cmbHzAc.DroppedDown && _cmbHzAc.Items.Count > 0)
                 {
-                    _cmbHzAc.SelectedIndex = FindClosestIndex(_availableHz, resp.Config.AcRefreshRateHz);
+                    SetComboIndexIfChanged(_cmbHzAc, FindClosestIndex(_availableHz, resp.Config.AcRefreshRateHz));
                 }
 
                 _chkAutoBright.Checked = resp.Config.AutoBrightnessEnabled;
                 if (!_cmbBrightDc.DroppedDown)
                 {
-                    _cmbBrightDc.SelectedIndex = FindClosestIndex(BrightOptions, resp.Config.DcBrightnessPercent);
+                    SetComboIndexIfChanged(_cmbBrightDc, FindClosestIndex(BrightOptions, resp.Config.DcBrightnessPercent));
                 }
                 if (!_cmbBrightAc.DroppedDown)
                 {
-                    _cmbBrightAc.SelectedIndex = FindClosestIndex(BrightOptions, resp.Config.AcBrightnessPercent);
+                    SetComboIndexIfChanged(_cmbBrightAc, FindClosestIndex(BrightOptions, resp.Config.AcBrightnessPercent));
                 }
 
                 _chkHighDrainAlert.Checked = resp.Config.AlertOnHighDrainBattery;
                 if (!_cmbDrainThreshold.DroppedDown)
                 {
-                    _cmbDrainThreshold.SelectedIndex = FindClosestIndex(DrainThresholds, resp.Config.HighDrainThresholdW);
+                    SetComboIndexIfChanged(_cmbDrainThreshold, FindClosestIndex(DrainThresholds, resp.Config.HighDrainThresholdW));
                 }
                 _chkKeepInhibitShutdown.Checked = resp.Config.KeepInhibitOnShutdown;
 
